@@ -76,6 +76,12 @@ class SpotifyDoctorCommand extends Command
             'Statt zu starten einreihen (POST /me/player/queue) und die Warteschlange auslesen',
         );
         $this->addOption(
+            'probe',
+            null,
+            InputOption::VALUE_NONE,
+            'Prüfen, ob der Körper eines Schreibaufrufs bei Spotify ankommt (ändert nichts an der Wiedergabe)',
+        );
+        $this->addOption(
             'transfer',
             't',
             InputOption::VALUE_NONE,
@@ -112,6 +118,10 @@ class SpotifyDoctorCommand extends Command
         try {
             $this->showDevices($io, $host);
             $before = $this->showState($io, $host, 'Wiedergabestand');
+
+            if ($input->getOption('probe')) {
+                return $this->probeBody($io, $host);
+            }
 
             $play = $input->getOption('play');
             if (false === $play) {
@@ -180,6 +190,48 @@ class SpotifyDoctorCommand extends Command
 
             return Command::FAILURE;
         }
+    }
+
+    /**
+     * Kommt der Körper eines Schreibaufrufs überhaupt bei Spotify an?
+     *
+     * Die Frage stellt sich, weil zwei Sorten Befehl sich verschieden verhalten: Was seine
+     * Daten in der Query trägt (POST /me/player/queue?uri=…), kommt an. Was sie im Körper
+     * trägt (PUT /me/player/play mit {"uris":…}, PUT /me/player mit {"device_ids":…}), wird mit
+     * 204 quittiert und hat keine Wirkung – und ein play OHNE Körper heisst bei Spotify
+     * „weiterspielen“. Genau so sah es am 14.11.2026 jedes Mal aus.
+     *
+     * Die Probe übergibt an ein erfundenes Gerät. Kommt der Körper an, antwortet Spotify mit
+     * 404: Dieses Gerät kennt es nicht. Kommt er nicht an, sieht Spotify einen leeren Aufruf
+     * und antwortet anders. Die Wiedergabe kann das nicht verändern – das Gerät gibt es nicht.
+     */
+    private function probeBody(SymfonyStyle $io, Host $host): int
+    {
+        $invented = str_repeat('0', 40);
+
+        $io->section('Körper-Probe');
+        $io->text(sprintf('PUT /me/player mit {"device_ids":["%s…"],"play":false}', mb_substr($invented, 0, 8)));
+
+        try {
+            $this->spotify->transferPlayback($host, $invented, false);
+        } catch (SpotifyApiException $e) {
+            if (404 === $e->statusCode) {
+                $io->success('404 – Spotify kennt dieses Gerät nicht. Der Körper kommt also an.');
+
+                return Command::SUCCESS;
+            }
+
+            $io->warning(sprintf('HTTP %s: %s', $e->statusCode ?? '?', $e->getMessage()));
+            $io->text('Kein 404 auf ein erfundenes Gerät: Spotify hat die Kennung nicht gesehen.');
+
+            return Command::FAILURE;
+        }
+
+        $io->warning('Spotify hat die Übergabe an ein erfundenes Gerät angenommen.');
+        $io->text('Dann hat es die Kennung nie gelesen – der Körper des Aufrufs kommt nicht an.');
+        $io->text('Damit ist jedes „play“ mit Titeln für Spotify ein leeres „weiterspielen“.');
+
+        return Command::FAILURE;
     }
 
     /**

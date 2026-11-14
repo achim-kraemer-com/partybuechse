@@ -16,6 +16,16 @@ final class PlaybackState
         public readonly int $progressMs,
         public readonly ?TrackInfo $track,
         public readonly \DateTimeImmutable $fetchedAt,
+        /**
+         * „off“, „track“ oder „context“ – und „track“ ist der Grund für diese Eigenschaft.
+         *
+         * Steht am Player „Titel wiederholen“, spielt er denselben Titel endlos und nimmt
+         * jeden Startbefehl mit 204 an, ohne ihn auszuführen. Am 14.11.2026 lief so dieselben
+         * 150 Sekunden immer wieder, und die Büchse übernahm im Takt des Titels, ohne dass sich
+         * etwas änderte.
+         */
+        public readonly ?string $repeatState = null,
+        public readonly bool $shuffleState = false,
     ) {
     }
 
@@ -31,7 +41,15 @@ final class PlaybackState
             progressMs: (int) ($payload['progress_ms'] ?? 0),
             track: \is_array($item) && !empty($item['uri']) ? TrackInfo::fromApi($item) : null,
             fetchedAt: $fetchedAt,
+            repeatState: isset($payload['repeat_state']) ? (string) $payload['repeat_state'] : null,
+            shuffleState: (bool) ($payload['shuffle_state'] ?? false),
         );
+    }
+
+    /** Spielt der Player denselben Titel endlos? Dann kann die Büchse keinen anderen starten. */
+    public function repeatsOneTrack(): bool
+    {
+        return 'track' === $this->repeatState;
     }
 
     public function remainingMs(): ?int
@@ -51,6 +69,7 @@ final class PlaybackState
             'isPlaying' => $this->isPlaying,
             'progressMs' => $this->progressMs,
             'track' => $this->track?->toArray(),
+            'repeatState' => $this->repeatState,
             'fetchedAt' => $this->fetchedAt->format(\DateTimeInterface::ATOM),
         ];
     }

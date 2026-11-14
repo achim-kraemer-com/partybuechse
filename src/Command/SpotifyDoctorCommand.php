@@ -263,6 +263,10 @@ class SpotifyDoctorCommand extends Command
             ['URI' => $state->track?->uri ?? '–'],
             ['Position' => sprintf('%d s von %d s', (int) ($state->progressMs / 1000), (int) (($state->track?->durationMs ?? 0) / 1000))],
             ['Rest' => null === $state->remainingMs() ? '–' : sprintf('%d ms', $state->remainingMs())],
+            // „Titel wiederholen“ erklärt den Fall, in dem der Player jeden Startbefehl
+            // annimmt und denselben Titel weiterspielt.
+            ['Wiederholen' => $state->repeatState ?? '(unbekannt)'],
+            ['Zufall' => $state->shuffleState ? 'ja' : 'nein'],
             ['Gelesen um' => $this->clock->now()->format('H:i:s')],
         );
 

@@ -464,7 +464,7 @@ class PlaybackSync
                 $actions[] = sprintf('Von Spotify übersprungen: %s', $this->label($running));
                 $party->clearPlaybackTrouble();
                 $running = null;
-            } elseif ($this->isStarting($running, $now)) {
+            } elseif ($this->isStarting($running, $now) && !$this->looksIgnored($party, $state, $now)) {
                 return new Settlement(hold: true);
             } else {
                 // Spotify hat den Start quittiert und trotzdem nichts gespielt: zurück in die
@@ -544,6 +544,27 @@ class PlaybackSync
         $this->entityManager->flush();
 
         return new Settlement($actions, spotifyChose: $spotifyChose);
+    }
+
+    /**
+     * Hat der Player den Startbefehl verworfen? Dann nicht erst das Anlauffenster abwarten.
+     *
+     * Erkennbar daran, dass er den Wunsch wieder von vorn spielt, den die Büchse eben abgehakt
+     * hat. Dieser Player ersetzt einen Zusammenhang aus einzelnen Titeln nicht – er beginnt
+     * den letzten wieder. Gleich nach einer Übernahme zeigt er den alten Titel noch kurz, aber
+     * an dessen Ende; von vorn ist etwas anderes.
+     */
+    private function looksIgnored(Party $party, PlaybackState $state, \DateTimeImmutable $now): bool
+    {
+        $current = $state->track;
+
+        if (null === $current || $state->progressMs > self::RESTART_MS) {
+            return false;
+        }
+
+        $again = $this->suggestions->findLastPlayedByUri($party, $current->uri);
+
+        return null !== $again && $this->justPlayed($again, $now);
     }
 
     /** Hat die Büchse diesen Wunsch gerade erst abgehakt? */
@@ -739,26 +760,27 @@ class PlaybackSync
         $wish->markPlaying($now);
         $this->entityManager->flush();
 
-        try {
-            // Beim zweiten Versuch das Gerät ausdrücklich an sich nehmen. Ein Player, dem die
-            // Titel ausgegangen sind, nimmt ein „play“ an und spielt trotzdem weiter, was er
-            // schon hatte – im Log steht dann „Start nicht angekommen“, während der Vorgänger
-            // läuft. PUT /me/player ist der von Spotify vorgesehene Weg, ein Gerät wieder zu
-            // übernehmen; erst danach greift ein Startbefehl zuverlässig.
-            if (null !== $deviceId && $party->getFailedStarts() > 0) {
-                try {
-                    $this->spotify->transferPlayback($party->getHost(), $deviceId, false);
-                } catch (SpotifyApiException $e) {
-                    // Lehnt Spotify die Übergabe ab (etwa weil das Gerät längst aktiv ist),
-                    // bleibt es beim Startversuch: schlechter als ohne sie wird er nicht.
-                    $this->logger->notice('Taking the device over before the retry was refused', [
-                        'party' => $party->getCode(),
-                        'error' => $e->getMessage(),
-                    ]);
-                }
-            }
+        // Hat der Player den letzten Startbefehl verworfen, dann nicht noch einmal dasselbe.
+        //
+        // Am 14.11.2026 liess sich auf dem Gerät des Hosts kein Zusammenhang aus einzelnen
+        // Titeln durch einen neuen ersetzen: „play“ mit uris wurde mit 204 quittiert und
+        // verworfen, neun von neun Mal, während es aus einer Playlist heraus jedes Mal wirkte.
+        // Eine ausdrückliche Geräteübergabe half nicht. Was ankam, war das Einreihen – und das
+        // trägt seine Daten in der Query, nicht im Körper.
+        //
+        // Also: einreihen und hineinspringen. Die Büchse bleibt der DJ, denn sie reiht genau
+        // einen Titel ein und springt sofort hinein; liegen bleibt nichts. Nur das Netz aus
+        // PRELOAD fällt auf diesem Weg weg – dafür erkennt settle() den Titel, der von vorn
+        // beginnt, und holt den Player zurück.
+        $viaQueue = $party->getFailedStarts() > 0;
 
-            $this->spotify->startPlayback($party->getHost(), $uris, null, $deviceId);
+        try {
+            if ($viaQueue) {
+                $this->spotify->addToQueue($party->getHost(), $wish->getSpotifyUri());
+                $this->spotify->skipToNext($party->getHost());
+            } else {
+                $this->spotify->startPlayback($party->getHost(), $uris, null, $deviceId);
+            }
         } catch (\Throwable $e) {
             // Zurück in die Rangliste. Läuft der Titel trotzdem (Zeitüberschreitung ohne
             // Antwort), merkt settle() das beim nächsten Durchgang am Player und bucht ihn
@@ -778,7 +800,8 @@ class PlaybackSync
             'party' => $party->getCode(),
             'what' => $what,
             'wish' => $wish->getSpotifyUri(),
-            'preloaded' => \array_slice($uris, 1),
+            'way' => $viaQueue ? 'queue+next' : 'play',
+            'preloaded' => $viaQueue ? [] : \array_slice($uris, 1),
         ]);
 
         return [sprintf('%s: %s', $what, $this->label($wish))];

@@ -698,30 +698,66 @@ final class PlaybackSyncTest extends KernelTestCase
     }
 
     /**
-     * Der Fall vom 14.11.2026: Der Player hatte unseren einzigen Titel ausgespielt, nahm jedes
-     * „play“ mit 204 an und spielte weiter, was er schon hatte. Nach einem solchen Fehlstart
-     * nimmt die Büchse das Gerät deshalb erst ausdrücklich an sich (PUT /me/player) und startet
-     * dann – der von Spotify vorgesehene Weg.
+     * Der Fall vom 14.11.2026: Auf dem Gerät des Hosts liess sich ein Zusammenhang aus
+     * einzelnen Titeln nicht durch einen neuen ersetzen. „play“ mit uris wurde mit 204
+     * quittiert und verworfen – neun von neun Mal, während es aus einer Playlist heraus jedes
+     * Mal wirkte. Auch eine ausdrückliche Geräteübergabe half nicht. Angekommen ist das
+     * Einreihen, das seine Daten in der Query trägt.
+     *
+     * Nach einem verworfenen Start geht die Büchse deshalb den anderen Weg: einreihen und
+     * hineinspringen. Genau ein Titel, und sofort hinein – liegen bleibt nichts.
      */
-    public function testAfterAFailedStartTheDeviceIsTakenOverBeforeTheNextTry(): void
+    public function testAfterARejectedStartTheWishIsQueuedAndSkippedInto(): void
     {
         $this->spotify->state = new PlaybackState('dev', 'Küche', false, 0, null, $this->clock->now());
         $this->sync->sync($this->party);
-        self::assertNotContains('transfer', $this->spotify->callNames(), 'Der erste Versuch braucht das nicht.');
+        self::assertNotContains('queue', $this->spotify->callNames(), 'Der erste Versuch geht über play.');
 
         // Der Start kommt nicht an.
         $this->clock->sleep(PlaybackSync::STARTUP_SECONDS);
         $this->sync->sync($this->party);
         self::assertSame(1, $this->party->getFailedStarts());
 
-        // Der nächste Versuch nimmt das Gerät zuerst an sich.
+        // Der nächste Versuch nimmt den anderen Weg.
         $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
         $this->sync->sync($this->party);
 
-        self::assertSame(['transfer', 'dev', false], $this->spotify->calls[array_search('transfer', $this->spotify->callNames(), true)]);
         $names = $this->spotify->callNames();
-        $transferAt = array_search('transfer', $names, true);
-        self::assertSame('play', $names[$transferAt + 1], 'Erst übernehmen, dann starten.');
+        $queueAt = array_search('queue', $names, true);
+        self::assertNotFalse($queueAt, 'Der Wunsch wird eingereiht.');
+        self::assertSame(['queue', $this->top->getSpotifyUri()], $this->spotify->calls[$queueAt]);
+        self::assertSame('next', $names[$queueAt + 1], 'Und sofort hineingesprungen.');
+        self::assertSame(
+            1,
+            \count(array_filter($names, static fn (string $n): bool => 'play' === $n)),
+            'Und kein zweites play, das wieder verworfen würde.',
+        );
+    }
+
+    /**
+     * Und darauf muss die Büchse nicht acht Sekunden warten: Spielt der Player den Wunsch
+     * wieder von vorn, den sie eben abgehakt hat, ist der Startbefehl verworfen. Gleich nach
+     * einer Übernahme zeigt er den alten Titel noch kurz – aber an dessen Ende, nicht von vorn.
+     */
+    public function testARejectedStartIsNoticedWithoutWaitingOutTheStartupWindow(): void
+    {
+        $this->top->markPlaying($this->clock->now());
+        $this->top->confirm($this->clock->now());
+        $this->em->flush();
+
+        // Übernahme am Ende des laufenden Wunsches.
+        $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 199_000, isPlaying: true);
+        $this->sync->sync($this->party);
+        self::assertSame(SuggestionStatus::Playing, $this->second->getStatus());
+
+        // Der Player beginnt stattdessen den alten Wunsch von vorn.
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+        $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 1_000, isPlaying: true);
+        $result = $this->sync->sync($this->party);
+
+        self::assertSame(Party::SYNC_ERROR, $result->status);
+        self::assertSame(SuggestionStatus::Open, $this->second->getStatus(), 'Zurück in die Liste.');
+        self::assertSame(1, $this->party->getFailedStarts(), 'Und der andere Weg ist dran.');
     }
 
     /** Läuft der Wunsch doch an, ist das Zählwerk wieder bei null. */

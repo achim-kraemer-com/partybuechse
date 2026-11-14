@@ -402,6 +402,33 @@ final class PlaybackSyncTest extends KernelTestCase
     }
 
     /**
+     * Der Fall, den du gehört hast: derselbe Wunsch zweimal. Geht dem Player der Zusammenhang
+     * aus, hört er nicht auf, sondern beginnt den letzten Titel wieder – am 14.11.2026 lief so
+     * einer dreimal hintereinander, sechs Minuten am Stück. Niemand hat ihn zweimal gewünscht.
+     */
+    public function testAWishThatStartsOverFromTheTopIsNotPlayedTwice(): void
+    {
+        $this->top->markPlaying($this->clock->now());
+        $this->top->confirm($this->clock->now());
+        $this->em->flush();
+
+        // Er läuft aus, und die Büchse hakt ihn ab.
+        $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 199_000, isPlaying: true);
+        $this->sync->sync($this->party);
+        self::assertSame(SuggestionStatus::Playing, $this->second->getStatus(), 'Der nächste ist gestartet.');
+
+        // Der Player beginnt trotzdem den alten wieder, statt den neuen zu spielen.
+        foreach ([1, 2] as $look) {
+            $this->clock->sleep(PlaybackSync::STARTUP_SECONDS);
+            $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 1_000 * $look, isPlaying: true);
+            $result = $this->sync->sync($this->party);
+        }
+
+        self::assertStringContainsString('Noch einmal von vorn', (string) $result->message);
+        self::assertStringContainsString('Zurückgeholt', (string) $result->message);
+    }
+
+    /**
      * Die Gegenprobe: Was der Host selbst angestellt hat, läuft aus. Die Büchse holt den Player
      * nur zurück, wenn Spotify nach IHREM Titel weitergemacht hat.
      */

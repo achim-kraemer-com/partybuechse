@@ -153,6 +153,17 @@ class PlaybackSync
      */
     private const STALLED_MS = 2_000;
 
+    /**
+     * So weit darf ein Titel gelaufen sein, damit er noch als „fängt gerade von vorn an“ gilt.
+     *
+     * Geht einem Player der Zusammenhang aus, hören manche nicht auf, sondern beginnen den
+     * letzten Titel wieder. Am 14.11.2026 lief ein Wunsch so dreimal hintereinander.
+     */
+    private const RESTART_MS = 30_000;
+
+    /** So lange nach dem Abhaken gilt ein Wunsch als gerade erst gelaufen. */
+    private const JUST_PLAYED_SECONDS = 90;
+
     public function __construct(
         private readonly SpotifyApiInterface $spotify,
         private readonly SuggestionRepository $suggestions,
@@ -510,6 +521,17 @@ class PlaybackSync
             $spotifyChose = null !== $current && !$fromOurList;
         }
 
+        // Derselbe Wunsch noch einmal, von vorn: Geht diesem Player der Zusammenhang aus, hört
+        // er nicht auf, sondern beginnt den letzten Titel wieder. Gewünscht hat das niemand –
+        // am 14.11.2026 lief so ein Wunsch dreimal hintereinander, sechs Minuten am Stück.
+        if (null === $running && !$fromOurList && null !== $current && $state->progressMs <= self::RESTART_MS) {
+            $again = $this->suggestions->findLastPlayedByUri($party, $current->uri);
+            if (null !== $again && $this->justPlayed($again, $now)) {
+                $actions[] = sprintf('Noch einmal von vorn: %s', $this->label($again));
+                $spotifyChose = true;
+            }
+        }
+
         // Der Wunsch, der am Player läuft, ohne dass die Büchse ihn selbst gestartet hat.
         if ($fromOurList) {
             $next->markPlaying($now);
@@ -522,6 +544,15 @@ class PlaybackSync
         $this->entityManager->flush();
 
         return new Settlement($actions, spotifyChose: $spotifyChose);
+    }
+
+    /** Hat die Büchse diesen Wunsch gerade erst abgehakt? */
+    private function justPlayed(Suggestion $wish, \DateTimeImmutable $now): bool
+    {
+        $playedAt = $wish->getPlayedAt();
+
+        return null !== $playedAt
+            && ($now->getTimestamp() - $playedAt->getTimestamp()) <= self::JUST_PLAYED_SECONDS;
     }
 
     /** Welchen Titel zeigte der Player beim vorigen Durchgang? */

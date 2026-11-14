@@ -19,21 +19,24 @@ use Symfony\Component\Console\Style\SymfonyStyle;
  * Der Herzschlag der Party – und mit dem DJ-Modus keine Kür mehr, sondern Pflicht.
  *
  * Die Partybüchse startet jeden Titel selbst, kurz vor dem Ende des laufenden. Dieses Fenster
- * muss jemand treffen, sonst springt Spotify von sich aus weiter und spielt, was in seiner
- * Warteschlange liegt. Seiten im Browser stossen den Abgleich zwar an, aber nur solange sie
- * sichtbar sind: Ein gesperrtes Handy oder ein Tab im Hintergrund pollt nicht mehr.
+ * muss jemand treffen, sonst entscheidet Spotify, was weiterläuft. Seiten im Browser stossen
+ * den Abgleich zwar an, aber nur solange sie sichtbar sind: Ein gesperrtes Handy oder ein Tab
+ * im Hintergrund pollt nicht mehr.
  *
  * Darum gehört dieser Dienst in den Betrieb. Dauerhaft:
  *
  *     php bin/console app:party:sync --watch
  *
- * Oder, wo kein Dauerprozess läuft (Plesk, Shared Hosting), als Cron-Eintrag jede Minute –
- * --max-runtime hält den Durchlauf kürzer als den Abstand zweier Starts:
+ * Wo kein Dauerprozess läuft (Plesk, Shared Hosting), tut es ein Cron-Eintrag jede Minute. Die
+ * Laufzeit gehört dabei LÄNGER als eine Minute, damit sich zwei Läufe überlappen:
  *
- *     * * * * * cd /pfad/zur/app && php bin/console app:party:sync --watch --max-runtime=55
+ *     * * * * * cd /pfad/zur/app && php bin/console app:party:sync --watch --max-runtime=70
  *
- * Mehrere Läufe gleichzeitig sind unschädlich: PlaybackSync sperrt pro Party und lässt pro
- * MIN_INTERVAL_SECONDS nur einen Durchgang zu, ganz gleich, woher er kommt.
+ * Ein kürzerer Wert (--max-runtime=55) lässt jede Minute ein paar Sekunden ohne jeden
+ * Durchgang. Trifft so eine Lücke das Ende eines Titels, entscheidet dort Spotify – und genau
+ * das sind die Wechsel, die „manchmal“ nicht stimmen. Zehn Sekunden Überlappung kosten
+ * nichts: PlaybackSync sperrt pro Party und lässt pro MIN_INTERVAL_SECONDS nur einen Durchgang
+ * zu, ganz gleich, woher er kommt. Der zweite Prozess fragt in dieser Zeit nur die Datenbank.
  */
 #[AsCommand(name: 'app:party:sync', description: 'Hält die laufende Party mit Spotify in Schritt (Dauerbetrieb mit --watch).')]
 class PartySyncCommand extends Command
@@ -50,7 +53,11 @@ class PartySyncCommand extends Command
     {
         $this
             ->addOption('watch', 'w', InputOption::VALUE_NONE, 'Weiterlaufen und alle paar Sekunden abgleichen')
-            ->addOption('interval', 'i', InputOption::VALUE_REQUIRED, 'Sekunden zwischen zwei Durchgängen', '2')
+            // Eine Sekunde, nicht zwei: Der eigentliche Abstand kommt aus PlaybackSync (dort
+            // aus der Restspielzeit des laufenden Titels). Dieser Takt bestimmt nur, wie genau
+            // der Dienst den berechneten Zeitpunkt trifft – und das Übernahmefenster ist drei
+            // Sekunden breit. Ein Durchgang ohne Fälligkeit kostet eine SQLite-Abfrage.
+            ->addOption('interval', 'i', InputOption::VALUE_REQUIRED, 'Sekunden zwischen zwei Durchgängen', '1')
             ->addOption('max-runtime', 'm', InputOption::VALUE_REQUIRED, 'Nach so vielen Sekunden beenden (0 = unbegrenzt)', '0');
     }
 

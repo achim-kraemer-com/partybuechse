@@ -43,6 +43,20 @@ class SuggestionRepository extends ServiceEntityRepository
     /** The wish the Partybüchse plays next, or null if nothing is wished for. */
     public function findTopOpen(Party $party): ?Suggestion
     {
+        return $this->findOpenRanking($party)[0] ?? null;
+    }
+
+    /**
+     * Die offenen Wünsche in der Reihenfolge, in der sie laufen sollen: meiste Stimmen zuerst,
+     * bei Gleichstand der ältere Wunsch.
+     *
+     * Der erste läuft als Nächstes. Die weiteren gehen beim Start als Netz mit an den Player
+     * (PlaybackSync::PRELOAD), damit Spotify am Ende des Titels nichts Eigenes anfängt.
+     *
+     * @return Suggestion[]
+     */
+    public function findOpenRanking(Party $party, int $limit = 1): array
+    {
         return $this->createQueryBuilder('s')
             ->andWhere('s.party = :party')
             ->andWhere('s.status = :status')
@@ -51,9 +65,9 @@ class SuggestionRepository extends ServiceEntityRepository
             ->orderBy('s.voteCount', \SortDirection::Descending)
             ->addOrderBy('s.createdAt', \SortDirection::Ascending)
             ->addOrderBy('s.id', \SortDirection::Ascending)
-            ->setMaxResults(1)
+            ->setMaxResults(max(1, $limit))
             ->getQuery()
-            ->getOneOrNullResult();
+            ->getResult();
     }
 
     /**

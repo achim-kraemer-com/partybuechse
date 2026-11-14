@@ -24,23 +24,41 @@ use Symfony\Component\Lock\LockFactory;
  * Spotify-Konto und nicht der Party: Die Web-API kann nur hineinlegen, nie herausnehmen oder
  * umsortieren. Alles andere, was dort liegt – vom Host selbst eingereihte Titel, Autoplay,
  * Reste einer früheren Party –, läuft zwischen den Wünschen an, und wer gerade oben in der
- * Rangliste steht, entschied sich schon drei Minuten vorher. Genau das waren die „falschen
- * Lieder“.
+ * Rangliste steht, entschied sich schon drei Minuten vorher.
  *
- * Jetzt wird nichts mehr eingereiht. Ein Durchgang:
- *  1. Playback-Status lesen und als „Läuft gerade“ speichern.
- *  2. Abschließen: Lief unser gestarteter Titel und läuft er nicht mehr, gilt er als gelaufen.
- *     Ist er noch nicht angelaufen, bekommt er STARTUP_SECONDS Zeit – und wenn er sie nicht
- *     nutzt, geht er zurück in die Rangliste, statt die Liste leerzuräumen. Hat der Host einen
- *     Wunsch von Hand gestartet, gilt er ab jetzt als der laufende.
- *  3. Ist der Player untätig oder der laufende Titel fast zu Ende, den bestbewerteten Wunsch
- *     direkt starten (PUT /me/player/play). Die Rangliste entscheidet im Moment des Wechsels.
+ * Seitdem startet die Büchse jeden Wunsch selbst, kurz vor dem Ende des laufenden Titels. Das
+ * verlegte den Fehler nur: Wer einen Titel in einem Fenster von drei Sekunden starten muss,
+ * muss dieses Fenster auch treffen. Zwischen zwei Cron-Läufen, nach einer Drosselung, bei
+ * einem langsamen Aufruf traf sie es nicht – und dann entschied Spotify, was weiterläuft.
+ * Genau das waren die „falschen Lieder“.
+ *
+ * Drei Regeln halten den Wechsel jetzt zusammen:
+ *
+ *  1. Nie allein starten. Ein „play“ nimmt immer den Top-Wunsch UND die nächsten auf der Liste
+ *     mit (PRELOAD). Spotify spielt sie in dieser Reihenfolge, ohne Lücke. Wird das
+ *     Übernahmefenster verpasst, läuft deshalb nicht Spotifys Autoplay an, sondern der Wunsch,
+ *     der danach auf der Liste stand – ein Titel, den sich jemand gewünscht hat.
+ *  2. Den Player zurückholen. Hat Spotify nach unserem Titel doch selbst entschieden, wartet
+ *     die Büchse nicht drei Minuten ab, sondern startet den Top-Wunsch sofort.
+ *  3. Einen Titel erst beim zweiten Blick für durchgelaufen halten. GET /me/player antwortet
+ *     nicht immer aus derselben Quelle und meldet gern noch den vorherigen Titel; ein einziger
+ *     solcher Blick hakte den laufenden Wunsch ab und startete mitten im Lied den nächsten.
+ *
+ * Ein Durchgang:
+ *  1. Playback-Status lesen.
+ *  2. Abschließen (settle): Lief unser gestarteter Titel und läuft er – zweimal gesehen –
+ *     nicht mehr, gilt er als gelaufen. Ist er noch nicht angelaufen, bekommt er
+ *     STARTUP_SECONDS Zeit und geht danach zurück in die Rangliste, statt die Liste
+ *     leerzuräumen. Läuft ein Wunsch, den die Büchse nicht selbst gestartet hat (der
+ *     mitgegebene Nachfolger, oder einer, den der Host von Hand gestartet hat), gilt er ab
+ *     jetzt als der laufende.
+ *  3. Starten (play): Player untätig, laufender Titel fast zu Ende, oder Spotify hat selbst
+ *     entschieden → Top-Wunsch samt Nachfolger starten. Die Rangliste entscheidet im Moment
+ *     des Wechsels.
  *  4. Keine Wünsche offen und Player untätig: Fallback-Playlist starten (falls konfiguriert).
  *
  * Der Preis sind die letzten Sekunden eines Titels: Die Büchse startet den nächsten Wunsch
- * TAKEOVER_MS vor dem Ende, weil Spotify sonst von selbst weiterspringt und ein fremder Titel
- * anfängt. Dafür entscheidet immer die Partybüchse, was als Nächstes läuft, und ein Wunsch kann
- * nicht mehr in einer anderen Party anlaufen.
+ * TAKEOVER_MS vor dem Ende, weil die Rangliste sonst nicht mehr entscheiden könnte.
  *
  * Die Musik des Hosts bleibt der natürliche Rückfall: Solange nichts gewünscht ist, fasst die
  * Büchse den Player nicht an (eine pausierte Wiedergabe ohnehin nie).
@@ -50,10 +68,27 @@ class PlaybackSync
     /**
      * So lange vor dem Ende des laufenden Titels wird der nächste Wunsch gestartet.
      *
-     * Muss über dem Abstand zweier Durchgänge liegen (MIN_INTERVAL_SECONDS), sonst fällt das
-     * Fenster zwischen zwei Durchgänge und Spotify springt vorher selbst weiter.
+     * Ein verpasstes Fenster kostet seit PRELOAD keinen falschen Titel mehr, sondern nur die
+     * jüngsten Stimmen: Dann läuft der Wunsch an, der beim letzten Start der nächste war.
      */
     public const TAKEOVER_MS = 3_000;
+
+    /**
+     * So viele Wünsche bekommt der Player bei jedem Start mit: der oberste und zwei als Netz.
+     *
+     * Ein „play“ mit mehreren Titeln spielt sie in dieser Reihenfolge, ohne Lücke und ohne dass
+     * Spotify dazwischen etwas Eigenes erfindet. Jeder Titel über den ersten hinaus ist ein
+     * Wechsel, den die Büchse ganz verschlafen darf: Zwei tragen über eine Lücke zwischen zwei
+     * Cron-Läufen, drei auch dann noch, wenn Spotify dabei Sekunden alte Antworten gibt – mit
+     * zwei blieb in dieser Lage eine Sekunde Autoplay zu hören (beides in PartyNightTest
+     * nachgestellt, über jede Lage der Lücke).
+     *
+     * Die ganze Liste mitzugeben wäre wieder die alte Warteschlange: Je tiefer das Netz, desto
+     * länger entscheidet eine Rangliste von vorher, solange die Büchse nicht hinsieht. Bei
+     * jeder Übernahme wird es neu gelegt – hier zählen also höchstens zwei Titel lang alte
+     * Stimmen, und auch nur, wenn gar kein Durchgang zustande kam.
+     */
+    public const PRELOAD = 3;
 
     /** Polling clients and the worker trigger a sync at most this often. */
     public const MIN_INTERVAL_SECONDS = 2;
@@ -103,8 +138,8 @@ class PlaybackSync
      *
      * Wann er endet, steht im Schnappschuss – dafür muss niemand alle zwei Sekunden nachfragen.
      * Dieser Deckel ist zugleich die Zeit, die ein Vorspulen oder ein Titelsprung in Spotify
-     * unbemerkt bleiben kann: lang genug, um die Last zu fünfteln, kurz genug, dass Spotifys
-     * Autoplay keinen fremden Titel unterbringt.
+     * unbemerkt bleiben kann: lang genug, um die Last zu fünfteln, kurz genug, dass die Büchse
+     * den Player schnell wieder an sich nimmt.
      */
     public const MAX_INTERVAL_SECONDS = 10;
 
@@ -171,11 +206,16 @@ class PlaybackSync
     private function interval(Party $party): int
     {
         $nowPlaying = $party->getNowPlaying();
+        $track = $nowPlaying['track'] ?? null;
 
-        if (\is_array($nowPlaying['track'] ?? null) && true !== ($nowPlaying['isPlaying'] ?? false)) {
+        if (\is_array($track) && true !== ($nowPlaying['isPlaying'] ?? false)) {
             // Pausiert: Die Büchse fasst den Player ohnehin nicht an, muss aber mitbekommen,
-            // wenn der Host weiterspielt.
-            return self::MAX_INTERVAL_SECONDS;
+            // wenn der Host weiterspielt. Steht der Titel dagegen am Ende, hat Spotify ihn
+            // gerade ausgespielt und schweigt seitdem – dann gehört der nächste Wunsch jetzt
+            // gestartet und nicht in zehn Sekunden.
+            $left = (int) ($track['durationMs'] ?? 0) - (int) ($nowPlaying['progressMs'] ?? 0);
+
+            return $left <= self::TAKEOVER_MS ? self::MIN_INTERVAL_SECONDS : self::MAX_INTERVAL_SECONDS;
         }
 
         $remaining = $this->remainingMs($party);
@@ -274,6 +314,8 @@ class PlaybackSync
         try {
             $settlement = $this->settle($party, $state, $now);
             $actions = $settlement->actions;
+            // Erst jetzt den Schnappschuss überschreiben: settle() braucht den vorherigen als
+            // zweiten Zeugen dafür, dass ein Titel wirklich durch ist.
             $this->snapshot($party, $state);
 
             if (null !== $settlement->problem) {
@@ -287,7 +329,7 @@ class PlaybackSync
             }
 
             if (!$settlement->hold) {
-                $actions = array_merge($actions, $this->play($party, $state, $now));
+                $actions = array_merge($actions, $this->play($party, $state, $now, $settlement->spotifyChose));
             }
         } catch (SpotifyApiException $e) {
             $this->entityManager->flush();
@@ -334,11 +376,11 @@ class PlaybackSync
                 $state = null;
             }
 
-            $top = $this->suggestions->findTopOpen($party);
+            $ranking = $this->suggestions->findOpenRanking($party, self::PRELOAD);
 
             try {
-                if (null !== $top) {
-                    $actions = $this->start($party, $top, $now, 'Gestartet', $state?->deviceId);
+                if ([] !== $ranking) {
+                    $actions = $this->start($party, $ranking, $now, 'Gestartet', $state?->deviceId);
                 } else {
                     $this->closeRunning($party, $now);
                     $this->spotify->skipToNext($party->getHost(), $state?->deviceId);
@@ -360,7 +402,8 @@ class PlaybackSync
      * Bringt die Wunschliste mit dem Player in Übereinstimmung.
      *
      * Ein gestarteter Wunsch ist erst dann durchgelaufen, wenn er auch einmal gelaufen IST.
-     * Spotify kennt kein „fertig“, nur das, was jetzt läuft – und meldet das verzögert.
+     * Spotify kennt kein „fertig“, nur das, was jetzt läuft – und meldet das verzögert und
+     * nicht immer aus derselben Quelle.
      */
     private function settle(Party $party, PlaybackState $state, \DateTimeImmutable $now): Settlement
     {
@@ -378,67 +421,103 @@ class PlaybackSync
             return new Settlement();
         }
 
+        // Läuft am Player ein anderer Wunsch dieser Party? Dann ist der Wechsel echt: der
+        // mitgegebene Nachfolger ist von selbst angelaufen, oder der Host hat in Spotify selbst
+        // einen Wunsch gestartet. Ein verspäteter Blick von Spotify zeigt immer einen Titel von
+        // vorher, nie einen von der Liste – diese Unterscheidung spart unten das Abwarten.
+        $next = null === $current ? null : $this->suggestions->findPendingByUri($party, $current->uri);
+        $fromOurList = null !== $next && $next->isOpen();
+
+        $spotifyChose = false;
+
         if (null !== $running && null === $running->getConfirmedAt()) {
             // Gestartet, aber noch nie im Player gesehen.
-            if ($this->isStarting($running, $now)) {
+            if ($fromOurList) {
+                // Der Start ist angekommen, nur hat Spotify unseren Titel gleich übersprungen –
+                // meistens, weil er im Land des Kontos nicht verfügbar ist. Es läuft schon der
+                // Nachfolger, den wir mitgegeben haben. Abgehakt, nicht zurück in die Liste:
+                // Sonst stünde er sofort wieder oben und würde bei jedem Wechsel übersprungen.
+                $running->markPlayed($now);
+                $actions[] = sprintf('Von Spotify übersprungen: %s', $this->label($running));
+                $party->clearPlaybackTrouble();
+                $running = null;
+            } elseif ($this->isStarting($running, $now)) {
                 return new Settlement(hold: true);
-            }
+            } else {
+                // Spotify hat den Start quittiert und trotzdem nichts gespielt: zurück in die
+                // Rangliste. Ihn jetzt abzuhaken würde die Liste leerräumen, ohne dass ein
+                // einziger Wunsch zu hören war.
+                $running->reopen();
+                $attempt = $party->countFailedStart();
+                $this->logger->warning('The started wish never reached the player', [
+                    'party' => $party->getCode(),
+                    'wish' => $running->getSpotifyUri(),
+                    'device' => $state->deviceName,
+                    'isPlaying' => $state->isPlaying,
+                    'playerShows' => $state->track?->uri,
+                    'attempt' => $attempt,
+                ]);
 
-            // Spotify hat den Start quittiert und trotzdem nichts gespielt: zurück in die
-            // Rangliste. Ihn jetzt abzuhaken würde die Liste leerräumen, ohne dass ein einziger
-            // Wunsch zu hören war.
-            $running->reopen();
-            $attempt = $party->countFailedStart();
-            $this->logger->warning('The started wish never reached the player', [
-                'party' => $party->getCode(),
-                'wish' => $running->getSpotifyUri(),
-                'device' => $state->deviceName,
-                'isPlaying' => $state->isPlaying,
-                'playerShows' => $state->track?->uri,
-                'attempt' => $attempt,
-            ]);
+                $problem = 'Spotify hat den Titel nicht gestartet. Spiele in Spotify kurz etwas an, dann übernimmt die Partybüchse.';
+                if ($attempt >= self::MAX_START_ATTEMPTS) {
+                    // Dreimal dasselbe ist keine Störung mehr. Weiter im Zehn-Sekunden-Takt zu
+                    // starten hiesse, das Spotify-Kontingent der App zu verbrennen.
+                    $party->quietenSpotify($now->modify(sprintf('+%d seconds', self::TROUBLE_PAUSE_SECONDS)));
+                    $problem = sprintf(
+                        'Spotify nimmt keinen Titel an (%d Versuche). Die Partybüchse wartet %d Minuten. Spiele in Spotify etwas an oder wähle ein anderes Gerät.',
+                        $attempt,
+                        (int) (self::TROUBLE_PAUSE_SECONDS / 60),
+                    );
+                }
+                $this->entityManager->flush();
 
-            $problem = 'Spotify hat den Titel nicht gestartet. Spiele in Spotify kurz etwas an, dann übernimmt die Partybüchse.';
-            if ($attempt >= self::MAX_START_ATTEMPTS) {
-                // Dreimal dasselbe ist keine Störung mehr. Weiter im Zehn-Sekunden-Takt zu
-                // starten hiesse, das Spotify-Kontingent der App zu verbrennen.
-                $party->quietenSpotify($now->modify(sprintf('+%d seconds', self::TROUBLE_PAUSE_SECONDS)));
-                $problem = sprintf(
-                    'Spotify nimmt keinen Titel an (%d Versuche). Die Partybüchse wartet %d Minuten. Spiele in Spotify etwas an oder wähle ein anderes Gerät.',
-                    $attempt,
-                    (int) (self::TROUBLE_PAUSE_SECONDS / 60),
+                return new Settlement(
+                    [sprintf('Start nicht angekommen: %s', $this->label($running))],
+                    problem: $problem,
                 );
             }
-            $this->entityManager->flush();
-
-            return new Settlement(
-                [sprintf('Start nicht angekommen: %s', $this->label($running))],
-                problem: $problem,
-            );
         }
 
         // Unser Titel lief und läuft jetzt nicht mehr: durch.
         if (null !== $running) {
+            // Aber erst, wenn es zweimal hintereinander so aussah. GET /me/player antwortet
+            // nicht immer aus derselben Quelle; ein einziger Blick auf den vorherigen Titel
+            // hakte den laufenden Wunsch ab, startete mitten im Lied den nächsten – und der
+            // nächste Blick tat dasselbe mit dem.
+            if (!$fromOurList && $running->getSpotifyUri() === $this->lastSeenUri($party)) {
+                return new Settlement(hold: true);
+            }
+
             $running->markPlayed($now);
             $actions[] = sprintf('Gelaufen: %s', $this->label($running));
             $running = null;
+
+            // Unser Titel ist zu Ende und es läuft etwas, das niemand sich gewünscht hat:
+            // Spotifys Autoplay, ein vom Host eingereihter Titel, ein Sprung im Player. Dann
+            // holt play() den Player zurück, statt das auszusitzen.
+            $spotifyChose = null !== $current && !$fromOurList;
         }
 
-        // Hat der Host einen Wunsch in Spotify selbst gestartet, ist er ab jetzt der laufende.
-        if (null === $running && null !== $current) {
-            $wish = $this->suggestions->findPendingByUri($party, $current->uri);
-            if (null !== $wish && $wish->isOpen()) {
-                $wish->markPlaying($now);
-                $wish->confirm($now);
-                // Der Player spielt einen Wunsch: Was vorher schiefging, ist damit Geschichte.
-                $party->clearPlaybackTrouble();
-                $actions[] = sprintf('Läuft: %s', $this->label($wish));
-            }
+        // Der Wunsch, der am Player läuft, ohne dass die Büchse ihn selbst gestartet hat.
+        if ($fromOurList) {
+            $next->markPlaying($now);
+            $next->confirm($now);
+            // Der Player spielt einen Wunsch: Was vorher schiefging, ist damit Geschichte.
+            $party->clearPlaybackTrouble();
+            $actions[] = sprintf('Läuft: %s', $this->label($next));
         }
 
         $this->entityManager->flush();
 
-        return new Settlement($actions);
+        return new Settlement($actions, spotifyChose: $spotifyChose);
+    }
+
+    /** Welchen Titel zeigte der Player beim vorigen Durchgang? */
+    private function lastSeenUri(Party $party): ?string
+    {
+        $uri = $party->getNowPlaying()['track']['uri'] ?? null;
+
+        return \is_string($uri) ? $uri : null;
     }
 
     /** Läuft für diesen Wunsch noch das Anlauffenster? */
@@ -473,20 +552,23 @@ class PlaybackSync
      *
      * @return string[]
      */
-    private function play(Party $party, PlaybackState $state, \DateTimeImmutable $now): array
+    private function play(Party $party, PlaybackState $state, \DateTimeImmutable $now, bool $spotifyChose): array
     {
         $current = $state->track;
         $remaining = $state->remainingMs();
 
-        // Pausiert: Der Host hat die Musik angehalten. Dann hält sich die Büchse zurück.
+        // Pausiert: Der Host hat die Musik angehalten. Dann hält sich die Büchse zurück – auch
+        // wenn Spotify dazwischen etwas Eigenes angefangen hat. Ein ausgespielter Titel sieht
+        // ähnlich aus („spielt nicht“ mit dem Titel am Ende), ist aber Stille und gehört
+        // weitergeführt.
         if (null !== $current && !$state->isPlaying && $state->progressMs > 0 && (null === $remaining || $remaining >= 1_500)) {
             return [];
         }
 
         $idle = null === $current || !$state->isPlaying;
-        $top = $this->suggestions->findTopOpen($party);
+        $ranking = $this->suggestions->findOpenRanking($party, self::PRELOAD);
 
-        if (null === $top) {
+        if ([] === $ranking) {
             $fallback = $party->getFallbackPlaylistUri();
             if (null === $fallback) {
                 return [];
@@ -498,7 +580,7 @@ class PlaybackSync
             $running = $this->suggestions->findPlaying($party);
             $ourTrackIsEnding = null !== $running && null !== $remaining && $remaining <= self::TAKEOVER_MS;
 
-            if ($idle || $ourTrackIsEnding) {
+            if ($idle || $ourTrackIsEnding || $spotifyChose) {
                 $this->closeRunning($party, $now);
                 $this->spotify->startPlayback($party->getHost(), [], $fallback, $state->deviceId);
 
@@ -509,33 +591,53 @@ class PlaybackSync
         }
 
         if ($idle) {
-            return $this->start($party, $top, $now, 'Gestartet', $state->deviceId);
+            return $this->start($party, $ranking, $now, 'Gestartet', $state->deviceId);
+        }
+
+        // Nach unserem Titel läuft etwas, das sich niemand gewünscht hat. Drei Minuten darauf
+        // zu warten hiesse, die Party von Spotify moderieren zu lassen.
+        if ($spotifyChose) {
+            return $this->start($party, $ranking, $now, 'Zurückgeholt', $state->deviceId);
         }
 
         if (null !== $remaining && $remaining <= self::TAKEOVER_MS) {
-            return $this->start($party, $top, $now, 'Übernommen', $state->deviceId);
+            return $this->start($party, $ranking, $now, 'Übernommen', $state->deviceId);
         }
 
         return [];
     }
 
     /**
-     * Startet einen Wunsch auf dem Player des Hosts.
+     * Startet den obersten Wunsch – und gibt dem Player die nächsten gleich mit.
      *
      * Erst vermerken, dann starten: Geht der Schreibvorgang verloren, läuft der Titel, ohne
      * dass die Liste es weiss – und beim nächsten Durchgang würde er erneut von vorn beginnen.
      * Lehnt Spotify ab, geht der Wunsch zurück in die Rangliste.
      *
+     * Die mitgegebenen Nachfolger bleiben offen: Sie laufen nur an, wenn die Büchse das
+     * Übernahmefenster am Ende des ersten verpasst – und werden dann beim Abschliessen als die
+     * laufenden erkannt. Trifft sie das Fenster, entscheidet die Rangliste neu, und die
+     * Nachfolger stehen noch da, wo sie standen.
+     *
+     * @param Suggestion[] $ranking der oberste Wunsch zuerst, höchstens PRELOAD Einträge
+     *
      * @return string[]
      */
-    private function start(Party $party, Suggestion $wish, \DateTimeImmutable $now, string $what, ?string $deviceId): array
+    private function start(Party $party, array $ranking, \DateTimeImmutable $now, string $what, ?string $deviceId): array
     {
+        $ranking = \array_slice(array_values($ranking), 0, self::PRELOAD);
+        $wish = $ranking[0];
+        $uris = array_values(array_unique(array_map(
+            static fn (Suggestion $s): string => $s->getSpotifyUri(),
+            $ranking,
+        )));
+
         $this->closeRunning($party, $now);
         $wish->markPlaying($now);
         $this->entityManager->flush();
 
         try {
-            $this->spotify->startPlayback($party->getHost(), [$wish->getSpotifyUri()], null, $deviceId);
+            $this->spotify->startPlayback($party->getHost(), $uris, null, $deviceId);
         } catch (\Throwable $e) {
             // Zurück in die Rangliste. Läuft der Titel trotzdem (Zeitüberschreitung ohne
             // Antwort), merkt settle() das beim nächsten Durchgang am Player und bucht ihn
@@ -555,6 +657,7 @@ class PlaybackSync
             'party' => $party->getCode(),
             'what' => $what,
             'wish' => $wish->getSpotifyUri(),
+            'preloaded' => \array_slice($uris, 1),
         ]);
 
         return [sprintf('%s: %s', $what, $this->label($wish))];

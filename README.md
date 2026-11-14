@@ -5,7 +5,7 @@ Gäste scannen einen QR-Code, wünschen sich Songs aus dem Spotify-Katalog, bewe
 - Jeder Gast hat **3 Stimmen** (einstellbar). Ein eigener Wunsch kostet eine Stimme, Stimmen für fremde Wünsche ebenfalls.
 - Sobald ein Wunsch gelaufen ist, bekommen alle Wähler ihre Stimme zurück.
 - Gäste brauchen **keine App und keinen Account**. Der Host-Bereich liegt hinter einer Login-Maske; nur der Host verbindet sein Spotify-Premium-Konto.
-- Die Musik läuft über den normalen Spotify-Client des Hosts (Spotify Connect). **Die Partybüchse ist der DJ:** Sie startet jeden Wunsch selbst, kurz vor dem Ende des laufenden Titels, und reiht nichts in Spotifys Warteschlange ein. Was der Host selbst abspielt, läuft weiter, solange nichts gewünscht ist.
+- Die Musik läuft über den normalen Spotify-Client des Hosts (Spotify Connect). **Die Partybüchse ist der DJ:** Sie startet jeden Wunsch selbst, kurz vor dem Ende des laufenden Titels, und gibt dem Player die nächsten Wünsche gleich mit – so spielt Spotify zwischen zwei Wünschen nie etwas Eigenes. Was der Host selbst abspielt, läuft weiter, solange nichts gewünscht ist.
 
 Symfony 7.4 · PHP ≥ 8.2 · SQLite · kein Build-Schritt im Frontend · Docker-Image für den Server.
 
@@ -148,41 +148,68 @@ Wunschliste, Stimmen und Gäste.
 
 **Der Hintergrunddienst gehört dazu.** Jede *sichtbare* offene Seite (Gast, Display, Host)
 stößt den Abgleich mit Spotify an, im Hintergrund-Tab nur noch alle 15 Sekunden – und Browser
-bremsen Zeitgeber dort zusätzlich. Die Büchse startet den nächsten Wunsch aber wenige Sekunden
-vor dem Ende des laufenden Titels; wird dieses Fenster verpasst, springt Spotify selbst weiter
-und spielt etwas anderes. Deshalb im Partybetrieb mitlaufen lassen:
+bremsen Zeitgeber dort zusätzlich. Die Büchse entscheidet den Wechsel aber in den letzten
+Sekunden eines Titels; findet dort kein Durchgang statt, läuft der Wunsch an, der beim letzten
+Start als Nächster mitgegeben wurde – also ohne die Stimmen der letzten Minuten. Deshalb im
+Partybetrieb mitlaufen lassen:
 
 ```bash
 php bin/console app:party:sync --watch
 ```
 
-Wo kein Dauerprozess möglich ist (Plesk, Shared Hosting), reicht ein Cron-Eintrag jede Minute;
-`--max-runtime` hält jeden Lauf kürzer als den Abstand zweier Starts:
+Wo kein Dauerprozess möglich ist (Plesk, Shared Hosting), tut es ein Cron-Eintrag jede Minute.
+Die Laufzeit gehört dabei **länger** als eine Minute, damit sich zwei Läufe überlappen:
 
 ```bash
-* * * * * cd /pfad/zur/app && php bin/console app:party:sync --watch --max-runtime=55
+* * * * * cd /pfad/zur/app && php bin/console app:party:sync --watch --max-runtime=70
 ```
 
-Mehrere Läufe gleichzeitig sind unschädlich: `PlaybackSync` sperrt pro Party und lässt pro
-`MIN_INTERVAL_SECONDS` nur einen Durchgang zu, ganz gleich, ob er aus dem Dienst oder aus einem
-Browser kommt.
+Ein kürzerer Wert (`--max-runtime=55`, wie hier früher stand) lässt jede Minute ein paar
+Sekunden ohne jeden Durchgang. Mehrere Läufe gleichzeitig sind dagegen unschädlich:
+`PlaybackSync` sperrt pro Party und lässt pro `MIN_INTERVAL_SECONDS` nur einen Durchgang zu,
+ganz gleich, ob er aus dem Dienst oder aus einem Browser kommt – der zweite Prozess fragt in
+der Überlappung nur die Datenbank.
 
 ## 6. Wie der Abgleich funktioniert
 
-`App\Service\PlaybackSync` läuft höchstens alle 2 Sekunden pro Party (`MIN_INTERVAL_SECONDS`):
+`App\Service\PlaybackSync` läuft höchstens alle 2 Sekunden pro Party (`MIN_INTERVAL_SECONDS`),
+bei einem laufenden Titel seltener – der Abstand kommt aus dessen Restspielzeit:
 
-1. Playback-Status vom Host-Konto lesen und als „Läuft gerade“ speichern.
-2. Abschließen: Läuft der Titel, den die Büchse gestartet hat, nicht mehr → `played` (Stimmen
-   werden frei). Hat der Host einen Wunsch in Spotify selbst gestartet, gilt er ab jetzt als der
-   laufende (`playing`).
-3. Ist der Player untätig oder sind vom laufenden Titel **≤ 3 s** übrig (`TAKEOVER_MS`): den
-   bestbewerteten Wunsch mit `PUT /me/player/play` **selbst starten**.
+1. Playback-Status vom Host-Konto lesen.
+2. Abschließen: Läuft der Titel, den die Büchse gestartet hat, **zweimal hintereinander** nicht
+   mehr → `played` (Stimmen werden frei). Läuft ein Wunsch, den die Büchse nicht selbst gestartet
+   hat – der mitgegebene Nachfolger, oder einer, den der Host in Spotify selbst gestartet hat –,
+   gilt er ab jetzt als der laufende (`playing`). Dann den Schnappschuss „Läuft gerade“ schreiben.
+3. Starten: Ist der Player untätig, sind vom laufenden Titel **≤ 3 s** übrig (`TAKEOVER_MS`) oder
+   hat Spotify nach unserem Titel selbst entschieden, startet die Büchse mit
+   `PUT /me/player/play` den bestbewerteten Wunsch – **und gibt die nächsten der Liste gleich
+   mit** (`PRELOAD`, zusammen drei Titel).
 4. Keine Wünsche offen: Fallback-Playlist starten (falls konfiguriert) – wenn der Player untätig
    ist oder gerade der letzte Wunsch ausläuft. Ohne Playlist entscheidet dann Spotify (Autoplay),
    was weiterspielt.
 
 Ein pausierter Player wird nicht angefasst, und solange nichts gewünscht ist, läuft die Musik
 des Hosts unangetastet weiter.
+
+### Was den Wechsel zusammenhält
+
+Jeden Titel selbst zu starten genügt nicht: Wer ein Fenster von drei Sekunden treffen muss, muss
+es auch treffen. Zwischen zwei Cron-Läufen, nach einer Drosselung, bei einer langsamen Antwort
+traf die Büchse es nicht – und dann entschied Spotify. Drei Regeln halten den Wechsel jetzt
+zusammen (alle drei in `PlaybackSyncTest`, der ganze Abend in `PartyNightTest`):
+
+- **Nie allein starten.** Ein `play` nimmt immer den Top-Wunsch *und* die beiden nächsten der
+  Liste mit (`PRELOAD`). Spotify spielt sie in dieser Reihenfolge, ohne Lücke. Jeder Titel über
+  den ersten hinaus ist ein Wechsel, den die Büchse ganz verschlafen darf: Dann läuft kein
+  Autoplay-Titel an, sondern der nächste Wunsch. Die ganze Liste mitzugeben wäre wieder die alte
+  Warteschlange – je tiefer das Netz, desto länger entscheidet eine Rangliste von vorher,
+  solange die Büchse nicht hinsieht.
+- **Den Player zurückholen.** Lief nach unserem Titel doch etwas, das sich niemand gewünscht hat,
+  wartet die Büchse das nicht ab (vorher: drei Minuten), sondern startet den Top-Wunsch sofort.
+- **Erst beim zweiten Blick abhaken.** `GET /me/player` antwortet nicht immer aus derselben
+  Quelle und meldet gern noch den vorherigen Titel. Ein einziger solcher Blick hakte den
+  laufenden Wunsch ab und startete mitten im Lied den nächsten – und mit dem ging es genauso
+  weiter.
 
 ### Warum nichts mehr eingereiht wird
 
@@ -200,9 +227,9 @@ Genau das waren die falschen Lieder – nicht Spotify, nicht die Verbindung, nic
 Jetzt entscheidet die Rangliste im Moment des Wechsels, und es kann nichts mehr in der
 Warteschlange liegenbleiben, das in der nächsten Party anläuft.
 
-Der Preis sind die letzten rund drei Sekunden eines Titels: Die Büchse muss den nächsten Wunsch
-kurz vor dem Ende starten, weil Spotify sonst von selbst weiterspringt. `TAKEOVER_MS` in
-`PlaybackSync` ist die Stellschraube; sie muss über dem Abstand zweier Durchgänge liegen.
+Der Preis sind die letzten rund drei Sekunden eines Titels: Die Büchse startet den nächsten
+Wunsch kurz vor dem Ende, weil nur so die Rangliste im Moment des Wechsels entscheiden kann.
+`TAKEOVER_MS` in `PlaybackSync` ist die Stellschraube.
 
 ### Warum SQLite reicht
 
@@ -235,7 +262,13 @@ docker run --rm -v "$PWD:/app" -w /app php:8.3-cli sh -c 'php vendor/bin/phpunit
 
 Die Test-Umgebung braucht keine eigene Env-Datei: Kernel-Klasse, Test-Datenbank und Dummy-Zugangsdaten stehen mit `force="true"` in `phpunit.dist.xml`, damit eine lokale `.env` keine echten Credentials in den Testlauf trägt.
 
-`tests/Service/PlaybackSyncTest.php` deckt die Sync-Entscheidungen mit einem Fake-Spotify ab, `VotingServiceTest.php` die Stimmenregeln, `Controller/LoginTest.php` den Host-Login, `Controller/SmokeTest.php` die Seiten.
+`tests/Service/PlaybackSyncTest.php` deckt die einzelnen Sync-Entscheidungen mit einem
+Fake-Spotify ab. `tests/Service/PartyNightTest.php` lässt einen ganzen Abend laufen, Sekunde für
+Sekunde, gegen einen Player, der wirklich spielt (`tests/Support/SpotifyPlayerSimulator.php`):
+mit Lücken im Hintergrunddienst und mit verspäteten Antworten von Spotify. Geprüft wird der
+Mitschnitt – was war zu hören, in welcher Reihenfolge, wie lange. Dazu `VotingServiceTest.php`
+die Stimmenregeln, `Controller/LoginTest.php` den Host-Login, `Controller/SmokeTest.php` die
+Seiten.
 
 ## 9. Struktur
 
@@ -255,9 +288,10 @@ docker/, Dockerfile, compose.yaml   Container für Test und Hosting
 ## 10. Bekannte Grenzen
 
 - Spotify kann die Web API jederzeit weiter einschränken (zuletzt 11/2024, 05/2025, 02/2026). Der Development Mode ist für private Nutzung gedacht; für einen Dauerbetrieb in einer Bar wäre Extended Quota nötig, das Spotify nur Unternehmen mit 250.000 MAU gewährt.
-- Der Wechsel zwischen zwei Titeln ist ein harter Schnitt: Die letzten rund drei Sekunden des laufenden Titels fallen weg. Lückenlos ginge nur über Spotifys Warteschlange – und damit wäre die Kontrolle über die Reihenfolge wieder weg.
-- Hat der Host in Spotify selbst Titel eingereiht, laufen die nach dem aktuellen Wunsch an; die Büchse übernimmt dann am Ende dieses Titels wieder. Herausnehmen kann die Web-API sie nicht.
-- Läuft die Wunschliste leer und ist keine Fallback-Playlist eingetragen, spielt Spotify von sich aus weiter (Autoplay). Der nächste Wunsch übernimmt am Ende des laufenden Titels.
+- Der Wechsel zwischen zwei Titeln ist ein harter Schnitt: Die letzten rund drei Sekunden des laufenden Titels fallen weg. Wird das Fenster verpasst, läuft der mitgegebene Nachfolger lückenlos an – dann aber ohne die Stimmen der letzten Minuten. Sieht die Büchse länger nicht hin (Dienst aus, keine Seite offen), spielt der Player die zwei mitgegebenen Wünsche noch zu Ende und danach entscheidet Spotify.
+- Hat der Host in Spotify selbst Titel eingereiht, laufen die vor dem mitgegebenen Nachfolger an: Die Warteschlange des Kontos hat Vorrang, und herausnehmen kann die Web-API sie nicht. Die Büchse holt den Player am nächsten Durchgang zurück.
+- Läuft die Wunschliste leer und ist keine Fallback-Playlist eingetragen, spielt Spotify von sich aus weiter (Autoplay). Ein neuer Wunsch übernimmt am Ende des laufenden Titels.
+- Einen Titel, den Spotify beim Start überspringt (im Land des Kontos nicht verfügbar), hakt die Büchse ab, statt ihn immer wieder oben auf die Liste zu legen.
 - Episoden/Podcasts werden angezeigt, aber nicht als Wunsch angeboten.
 - Es gibt genau ein Host-Konto (aus der Umgebung). Mehrere Hosts bräuchten eine Benutzertabelle.
 
@@ -371,14 +405,17 @@ Dokumentwurzel. Sie überlebt den Deploy, weil der Hook kein `git clean` läuft 
    Geplante Aufgaben** einen Eintrag „jede Minute“ anlegen:
 
    ```bash
-   cd /var/www/vhosts/achim-kraemer.com/partybuechse.achim-kraemer.com && /opt/plesk/php/8.5/bin/php bin/console app:party:sync --watch --max-runtime=55
+   cd /var/www/vhosts/achim-kraemer.com/partybuechse.achim-kraemer.com && /opt/plesk/php/8.5/bin/php bin/console app:party:sync --watch --max-runtime=70
    ```
 
-   Ohne ihn hängt der Abgleich an sichtbaren Browser-Tabs. Die Büchse startet
-   jeden Titel selbst, wenige Sekunden vor dem Ende des laufenden; wird dieses
-   Fenster verpasst, spielt Spotify weiter, was es selbst für richtig hält.
-   Läuft keine Party, kostet der Dienst nichts weiter als eine Abfrage der
-   Datenbank pro Durchgang (keine Spotify-Aufrufe).
+   **70, nicht 55:** Bei 55 Sekunden Laufzeit und einem Start pro Minute liegen
+   jede Minute rund fünf Sekunden ohne jeden Durchgang. Trifft so eine Lücke das
+   Ende eines Titels, entscheidet dort Spotify. Mit 70 überlappen sich zwei
+   Läufe, und das kostet nichts: `PlaybackSync` sperrt pro Party und lässt pro
+   `MIN_INTERVAL_SECONDS` nur einen Durchgang zu. Läuft keine Party, kostet der
+   Dienst nichts weiter als eine Abfrage der Datenbank pro Durchgang (keine
+   Spotify-Aufrufe). Ohne den Eintrag hängt der Abgleich an sichtbaren
+   Browser-Tabs.
 
 ### Was tun, wenn im Betrieb etwas schiefgeht
 

@@ -142,11 +142,66 @@ final class PlaybackSyncTest extends KernelTestCase
         $result = $this->sync->sync($this->party);
 
         self::assertSame(Party::SYNC_OK, $result->status);
-        self::assertContains(['play', [$this->top->getSpotifyUri()], null], $this->spotify->calls);
+        self::assertContains(
+            ['play', [$this->top->getSpotifyUri(), $this->second->getSpotifyUri()], null],
+            $this->spotify->calls,
+        );
         self::assertSame(SuggestionStatus::Playing, $this->top->getStatus());
         self::assertEquals($this->clock->now(), $this->top->getStartedAt());
-        self::assertSame(SuggestionStatus::Open, $this->second->getStatus());
+        self::assertSame(SuggestionStatus::Open, $this->second->getStatus(), 'Der Nachfolger bleibt in der Liste.');
         self::assertStringContainsString('Top Wish', (string) $result->message);
+    }
+
+    /**
+     * Das Netz unter dem Übernahmefenster: Jeder Start gibt dem Player die nächsten Wünsche
+     * gleich mit. Spotify spielt sie in dieser Reihenfolge – wird das Fenster am Ende des
+     * ersten verpasst, läuft deshalb kein fremder Titel an, sondern der nächste der Liste.
+     */
+    public function testEveryStartHandsThePlayerTheFollowingWishesAsWell(): void
+    {
+        $third = $this->voting->suggest(
+            Fixtures::guest($this->em, $this->party, $this->clock->now(), str_repeat('e', 48), 'Emil'),
+            Fixtures::track('3', 'Third Wish'),
+        );
+        $this->spotify->state = new PlaybackState('dev', 'Küche', false, 0, null, $this->clock->now());
+
+        $this->sync->sync($this->party);
+
+        $play = array_values(array_filter($this->spotify->calls, static fn (array $c): bool => 'play' === $c[0]));
+        self::assertCount(1, $play);
+        self::assertSame(
+            [$this->top->getSpotifyUri(), $this->second->getSpotifyUri(), $third->getSpotifyUri()],
+            $play[0][1],
+            'Top-Wunsch und Nachfolger, in der Reihenfolge der Rangliste.',
+        );
+        self::assertCount(PlaybackSync::PRELOAD, $play[0][1]);
+    }
+
+    /**
+     * Verpasst die Büchse das Fenster, läuft der mitgegebene Nachfolger von selbst an. Dann
+     * gehört er ab sofort als der laufende gebucht – und nicht neu gestartet.
+     */
+    public function testThePreloadedWishThatStartsOnItsOwnBecomesTheRunningOne(): void
+    {
+        $this->spotify->state = new PlaybackState('dev', 'Küche', false, 0, null, $this->clock->now());
+        $this->sync->sync($this->party);
+        $startCalls = \count($this->spotify->calls);
+
+        // Der Top-Wunsch läuft an.
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+        $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 1_000, isPlaying: true);
+        $this->sync->sync($this->party);
+
+        // Niemand war da, als er endete: Spotify spielt den Nachfolger aus unserem Start.
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+        $this->spotify->state = $this->playing($this->second->toTrackInfo(), progressMs: 2_000, isPlaying: true);
+        $result = $this->sync->sync($this->party);
+
+        self::assertSame(SuggestionStatus::Played, $this->top->getStatus());
+        self::assertSame(SuggestionStatus::Playing, $this->second->getStatus(), 'Ohne Abwarten: der kommt von unserer Liste.');
+        self::assertNotNull($this->second->getConfirmedAt());
+        self::assertStringContainsString('Läuft: Second Wish', (string) $result->message);
+        self::assertSame($startCalls + 2, \count($this->spotify->calls), 'Nur gelesen, nichts neu gestartet.');
     }
 
     /** Die Rangliste entscheidet im Moment des Wechsels, nicht Minuten vorher. */
@@ -168,9 +223,12 @@ final class PlaybackSyncTest extends KernelTestCase
         $this->spotify->state = $this->playing(Fixtures::track('h', 'Host Song'), progressMs: 199_000, isPlaying: true);
         $this->sync->sync($this->party);
 
-        self::assertContains(['play', [$this->second->getSpotifyUri()], null], $this->spotify->calls);
+        self::assertContains(
+            ['play', [$this->second->getSpotifyUri(), $this->top->getSpotifyUri()], null],
+            $this->spotify->calls,
+        );
         self::assertSame(SuggestionStatus::Playing, $this->second->getStatus());
-        self::assertSame(SuggestionStatus::Open, $this->top->getStatus(), 'Der überholte Wunsch bleibt in der Liste.');
+        self::assertSame(SuggestionStatus::Open, $this->top->getStatus(), 'Der überholte Wunsch bleibt in der Liste – als Nachfolger.');
     }
 
     public function testIdlePlayerStartsTheTopWishImmediately(): void
@@ -179,7 +237,10 @@ final class PlaybackSyncTest extends KernelTestCase
 
         $this->sync->sync($this->party);
 
-        self::assertContains(['play', [$this->top->getSpotifyUri()], null], $this->spotify->calls);
+        self::assertContains(
+            ['play', [$this->top->getSpotifyUri(), $this->second->getSpotifyUri()], null],
+            $this->spotify->calls,
+        );
         self::assertSame(SuggestionStatus::Playing, $this->top->getStatus());
     }
 
@@ -193,7 +254,7 @@ final class PlaybackSyncTest extends KernelTestCase
         self::assertSame(SuggestionStatus::Open, $this->top->getStatus());
     }
 
-    /** Der laufende Wunsch bleibt laufen; erst wenn er nicht mehr läuft, ist er durch. */
+    /** Der laufende Wunsch bleibt laufen; erst wenn er zweimal nicht mehr läuft, ist er durch. */
     public function testTheRunningWishIsSettledWhenThePlayerHasMovedOn(): void
     {
         $this->top->markPlaying($this->clock->now());
@@ -206,14 +267,98 @@ final class PlaybackSyncTest extends KernelTestCase
         self::assertSame('Anna', $this->party->getNowPlaying()['wishedBy']);
         self::assertNotContains('play', $this->spotify->callNames());
 
-        // Jetzt läuft etwas anderes: abgehakt, und der nächste Wunsch wartet auf seinen Moment.
+        // Jetzt läuft etwas Fremdes – ein einziger Blick darauf entscheidet noch nichts.
         $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
         $this->spotify->state = $this->playing(Fixtures::track('h', 'Host Song'), progressMs: 1_000, isPlaying: true);
+        $this->sync->sync($this->party);
+        self::assertSame(SuggestionStatus::Playing, $this->top->getStatus(), 'Erst der zweite Blick zählt.');
+        self::assertNotContains('play', $this->spotify->callNames());
+
+        // Beim zweiten Mal ist er durch.
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
         $result = $this->sync->sync($this->party);
 
         self::assertSame(SuggestionStatus::Played, $this->top->getStatus());
         self::assertStringContainsString('Gelaufen', (string) $result->message);
-        self::assertSame(SuggestionStatus::Open, $this->second->getStatus());
+    }
+
+    /**
+     * Der Fehler, der die Lieder wechseln liess, obwohl keiner wechselte: GET /me/player
+     * antwortet nicht immer aus derselben Quelle und meldet gern noch den vorherigen Titel.
+     * Ein einziger solcher Blick hakte den laufenden Wunsch ab und startete mitten im Lied den
+     * nächsten – und mit dem ging es genauso weiter.
+     */
+    public function testASingleStaleAnswerFromSpotifyDoesNotEndTheRunningWish(): void
+    {
+        $this->top->markPlaying($this->clock->now());
+        $this->top->confirm($this->clock->now());
+        $this->em->flush();
+
+        $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 30_000, isPlaying: true);
+        $this->sync->sync($this->party);
+
+        // Ein Blick in die Vergangenheit: Spotify meldet noch den Titel von vorher.
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+        $this->spotify->state = $this->playing(Fixtures::track('h', 'Host Song'), progressMs: 150_000, isPlaying: true);
+        $this->sync->sync($this->party);
+
+        // Und schon ist unser Titel wieder da, wo er war.
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+        $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 34_000, isPlaying: true);
+        $this->sync->sync($this->party);
+
+        self::assertSame(SuggestionStatus::Playing, $this->top->getStatus(), 'Der laufende Wunsch läuft.');
+        self::assertSame(SuggestionStatus::Open, $this->second->getStatus(), 'Und nichts wurde angebrochen.');
+        self::assertNotContains('play', $this->spotify->callNames());
+    }
+
+    /**
+     * Hat Spotify nach unserem Titel doch selbst entschieden – Autoplay, ein vom Host
+     * eingereihter Titel, ein Sprung im Player –, dann sass die Büchse das aus: play() griff
+     * erst wieder drei Sekunden vor dem Ende dieses Titels ein. Drei Minuten lang lief damit,
+     * was sich niemand gewünscht hatte, und beim nächsten verpassten Fenster wieder.
+     */
+    public function testWhenSpotifyPicksTheNextTrackThePlayerIsTakenBackAtOnce(): void
+    {
+        $this->top->markPlaying($this->clock->now());
+        $this->top->confirm($this->clock->now());
+        $this->em->flush();
+
+        // Mitten im Titel: Hier gibt es nichts zu entscheiden.
+        $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 30_000, isPlaying: true);
+        $this->sync->sync($this->party);
+        self::assertNotContains('play', $this->spotify->callNames());
+
+        // Und dann war beim Ende niemand da – kein Durchgang im Übernahmefenster, etwa weil
+        // zwischen zwei Cron-Läufen eine Lücke lag. Spotify hat sich selbst etwas ausgesucht,
+        // ganz am Anfang, also noch fast drei Minuten lang.
+        foreach ([1, 2] as $look) {
+            $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+            $this->spotify->state = $this->playing(Fixtures::track('x', 'Autoplay'), progressMs: 2_000 * $look, isPlaying: true);
+            $result = $this->sync->sync($this->party);
+        }
+
+        self::assertSame(SuggestionStatus::Played, $this->top->getStatus());
+        self::assertSame(SuggestionStatus::Playing, $this->second->getStatus());
+        self::assertContains(['play', [$this->second->getSpotifyUri()], null], $this->spotify->calls);
+        self::assertStringContainsString('Zurückgeholt', (string) $result->message);
+    }
+
+    /**
+     * Die Gegenprobe: Was der Host selbst angestellt hat, läuft aus. Die Büchse holt den Player
+     * nur zurück, wenn Spotify nach IHREM Titel weitergemacht hat.
+     */
+    public function testTheHostsOwnTrackPlaysOutEvenWithWishesWaiting(): void
+    {
+        $this->spotify->state = $this->playing(Fixtures::track('h', 'Host Song'), progressMs: 20_000, isPlaying: true);
+        $this->sync->sync($this->party);
+
+        $this->clock->sleep(PlaybackSync::MAX_INTERVAL_SECONDS);
+        $this->spotify->state = $this->playing(Fixtures::track('h', 'Host Song'), progressMs: 30_000, isPlaying: true);
+        $this->sync->sync($this->party);
+
+        self::assertNotContains('play', $this->spotify->callNames());
+        self::assertSame(SuggestionStatus::Open, $this->top->getStatus());
     }
 
     /** Zwei Wünsche hintereinander: Am Ende des einen startet die Büchse den nächsten. */
@@ -365,10 +510,37 @@ final class PlaybackSyncTest extends KernelTestCase
 
         $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
         $this->spotify->state = $this->playing(Fixtures::track('h', 'Host Song'), progressMs: 1_000, isPlaying: true);
+        $this->sync->sync($this->party);
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
         $result = $this->sync->sync($this->party);
 
         self::assertSame(SuggestionStatus::Played, $this->top->getStatus());
         self::assertStringContainsString('Gelaufen', (string) $result->message);
+    }
+
+    /**
+     * Spotify nimmt den Start an und überspringt unseren Titel – meistens, weil er im Land des
+     * Kontos nicht verfügbar ist. Dann läuft schon der mitgegebene Nachfolger, und das ist
+     * keine Störung: Vorher zählte dieser Fall als „Start nicht angekommen“, und nach drei
+     * davon legte sich die Büchse fünf Minuten schlafen, während die Musik lief.
+     */
+    public function testATrackSpotifySkipsIsSettledInsteadOfCountingAsAFailedStart(): void
+    {
+        $this->spotify->state = new PlaybackState('dev', 'Küche', false, 0, null, $this->clock->now());
+        $this->sync->sync($this->party);
+        self::assertSame(SuggestionStatus::Playing, $this->top->getStatus());
+
+        // Der Player meldet nicht den gestarteten Titel, sondern den Nachfolger daraus.
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+        $this->spotify->state = $this->playing($this->second->toTrackInfo(), progressMs: 1_000, isPlaying: true);
+        $result = $this->sync->sync($this->party);
+
+        self::assertSame(Party::SYNC_OK, $result->status);
+        self::assertSame(SuggestionStatus::Played, $this->top->getStatus(), 'Seine Chance hatte er.');
+        self::assertSame(SuggestionStatus::Playing, $this->second->getStatus());
+        self::assertSame(0, $this->party->getFailedStarts());
+        self::assertFalse($this->party->isSpotifyQuiet($this->clock->now()));
+        self::assertStringContainsString('übersprungen', (string) $result->message);
     }
 
     /**
@@ -535,6 +707,20 @@ final class PlaybackSyncTest extends KernelTestCase
         // Sechs Sekunden vor Schluss: wieder im Zwei-Sekunden-Takt, damit die Übernahme sitzt.
         $this->spotify->state = $this->playing(Fixtures::track('h', 'Host Song'), progressMs: 194_000, isPlaying: true);
         $this->sync->sync($this->party);
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+        self::assertNotNull($this->sync->syncIfDue($this->party));
+    }
+
+    /**
+     * Ein ausgespielter Titel sieht wie eine Pause aus („spielt nicht“), ist aber Stille: Dann
+     * zählt jede Sekunde, sonst steht die Party bis zu zehn davon still.
+     */
+    public function testATrackThatHasJustFinishedKeepsTheFastRate(): void
+    {
+        $this->spotify->failPlayback = true; // sonst startet der erste Durchgang den Wunsch
+        $this->spotify->state = $this->playing(Fixtures::track('h', 'Host Song'), progressMs: 200_000, isPlaying: false);
+        $this->sync->sync($this->party);
+
         $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
         self::assertNotNull($this->sync->syncIfDue($this->party));
     }

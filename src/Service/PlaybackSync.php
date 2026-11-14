@@ -146,6 +146,13 @@ class PlaybackSync
     /** Sicherheitsabstand, damit der Durchgang vor dem Übernahmefenster liegt und nicht darin. */
     private const SAFETY_MS = 1_000;
 
+    /**
+     * Bis hierher gilt ein pausierter Titel als „noch nicht angelaufen“ und nicht als Pause.
+     *
+     * Darüber hat jemand mitten im Titel angehalten, und das ist die Sache des Hosts.
+     */
+    private const STALLED_MS = 2_000;
+
     public function __construct(
         private readonly SpotifyApiInterface $spotify,
         private readonly SuggestionRepository $suggestions,
@@ -415,7 +422,12 @@ class PlaybackSync
         // „ist nie angelaufen“.
         if (null !== $running && null !== $current && $running->getSpotifyUri() === $current->uri) {
             $running->confirm($now);
-            $party->clearPlaybackTrouble();
+            // Aber nur wirklich gespielt heisst, dass alles in Ordnung ist. Steht der Titel
+            // bloss geladen und pausiert am Anfang, ist nichts zu hören – dann bleibt das
+            // Zählwerk stehen, damit play() nicht endlos „weiterspielen“ ruft.
+            if ($state->isPlaying) {
+                $party->clearPlaybackTrouble();
+            }
             $this->entityManager->flush();
 
             return new Settlement();
@@ -557,6 +569,18 @@ class PlaybackSync
         $current = $state->track;
         $remaining = $state->remainingMs();
 
+        // Geladen, aber nicht angelaufen. Manche Geräte machen aus einem „play“ mit Titeln nur
+        // „Zusammenhang gesetzt“: Der Titel steht dann pausiert am Anfang, und zu hören ist
+        // nichts. Am 14.11.2026 stand die Party so still – „Pennywise – LORDY, 0 von 150
+        // Sekunden, spielt: nein“, und weil kein Wunsch mehr offen war, tat die Büchse nichts.
+        //
+        // Ein „play“ ohne Titel heisst „weiterspielen“. Dass dieses Gerät darauf anspringt,
+        // stand im selben Log: Genau so lief der vorherige Titel wieder an, als die Büchse
+        // eigentlich einen neuen starten wollte.
+        if ($this->isStalled($party, $state)) {
+            return $this->resume($party, $now);
+        }
+
         // Pausiert: Der Host hat die Musik angehalten. Dann hält sich die Büchse zurück – auch
         // wenn Spotify dazwischen etwas Eigenes angefangen hat. Ein ausgespielter Titel sieht
         // ähnlich aus („spielt nicht“ mit dem Titel am Ende), ist aber Stille und gehört
@@ -605,6 +629,54 @@ class PlaybackSync
         }
 
         return [];
+    }
+
+    /** Steht der Player am Anfang des Titels, den die Büchse gestartet hat? */
+    private function isStalled(Party $party, PlaybackState $state): bool
+    {
+        $current = $state->track;
+
+        if (null === $current || $state->isPlaying || $state->progressMs > self::STALLED_MS) {
+            return false;
+        }
+
+        $running = $this->suggestions->findPlaying($party);
+
+        return null !== $running && $running->getSpotifyUri() === $current->uri;
+    }
+
+    /**
+     * Sagt dem Player, er soll weiterspielen – und hört damit auf, wenn er nicht anspringt.
+     *
+     * Das Zählwerk ist dasselbe wie beim Fehlstart: Alle zehn Sekunden ein „weiterspielen“ zu
+     * schicken, bis Spotify das Kontingent sperrt, war schon einmal die Nacht vom 12.11.2026.
+     *
+     * @return string[]
+     */
+    private function resume(Party $party, \DateTimeImmutable $now): array
+    {
+        $running = $this->suggestions->findPlaying($party);
+        $attempt = $party->countFailedStart();
+
+        if ($attempt > self::MAX_START_ATTEMPTS) {
+            $party->quietenSpotify($now->modify(sprintf('+%d seconds', self::TROUBLE_PAUSE_SECONDS)));
+
+            return [sprintf(
+                'Spotify spielt nicht weiter (%d Versuche). Die Partybüchse wartet %d Minuten. Drücke in Spotify einmal auf Start.',
+                $attempt,
+                (int) (self::TROUBLE_PAUSE_SECONDS / 60),
+            )];
+        }
+
+        // Ohne Titel: Das ist „weiterspielen“, nicht „etwas Neues starten“.
+        $this->spotify->startPlayback($party->getHost());
+        $this->logger->info('The player was standing at the start of our wish, told it to play on', [
+            'party' => $party->getCode(),
+            'wish' => $running?->getSpotifyUri(),
+            'attempt' => $attempt,
+        ]);
+
+        return [sprintf('Weitergespielt: %s', null === $running ? 'der laufende Titel' : $this->label($running))];
     }
 
     /**

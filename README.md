@@ -210,6 +210,12 @@ zusammen (alle drei in `PlaybackSyncTest`, der ganze Abend in `PartyNightTest`):
   Quelle und meldet gern noch den vorherigen Titel. Ein einziger solcher Blick hakte den
   laufenden Wunsch ab und startete mitten im Lied den nächsten – und mit dem ging es genauso
   weiter.
+- **Einen stehenden Player anstossen.** Manche Geräte machen aus einem `play` mit Titeln nur
+  „Zusammenhang gesetzt“: Der Wunsch steht geladen und pausiert bei 0 Sekunden, zu hören ist
+  nichts. Steht der Player so am Anfang des Titels, den die Büchse gestartet hat, schickt sie
+  ein `play` **ohne** Titel – das heisst „weiterspielen“. Springt er dreimal nicht an, ist Ruhe
+  (sonst wäre es wieder ein Aufruf alle zehn Sekunden). Mitten im Titel angehalten bleibt
+  dagegen angehalten: Das ist die Sache des Hosts.
 - **Den Startbefehl nicht an ein Gerät adressieren.** `PUT /me/player/play` mit `device_id`
   behandelt Spotify wie eine Übergabe: Es quittiert mit 204 und spielt weiter, was auf dem Gerät
   lag, statt die mitgeschickten Titel zu starten – im Prod-Log vom 14.11.2026 viermal

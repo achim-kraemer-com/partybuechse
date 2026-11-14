@@ -254,6 +254,63 @@ final class PlaybackSyncTest extends KernelTestCase
         self::assertSame(SuggestionStatus::Open, $this->top->getStatus());
     }
 
+    /**
+     * Der Stand vom 14.11.2026, 16:02 Uhr: „Pennywise – LORDY, 0 von 150 Sekunden, spielt:
+     * nein“. Der Player hatte den Titel aus unserem „play“ übernommen und war am Anfang stehen
+     * geblieben – geladen, aber nicht angelaufen. Weil kein Wunsch mehr offen war, tat die
+     * Büchse nichts, und die Party stand still.
+     *
+     * Ein „play“ ohne Titel heisst „weiterspielen“; dass dieses Gerät darauf anspringt, stand
+     * im selben Log.
+     */
+    public function testAWishThatStandsLoadedAndPausedIsToldToPlayOn(): void
+    {
+        $this->top->markPlaying($this->clock->now());
+        $this->em->flush();
+        $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 0, isPlaying: false);
+
+        $result = $this->sync->sync($this->party);
+
+        self::assertContains(['play', [], null], $this->spotify->calls, '„play“ ohne Titel: weiterspielen.');
+        self::assertSame(SuggestionStatus::Playing, $this->top->getStatus());
+        self::assertSame(SuggestionStatus::Open, $this->second->getStatus(), 'Und nicht den nächsten anbrechen.');
+        self::assertStringContainsString('Weitergespielt', (string) $result->message);
+    }
+
+    /** Springt der Player auch darauf nicht an, kehrt Ruhe ein – statt alle zehn Sekunden zu rufen. */
+    public function testAPlayerThatNeverPlaysOnIsLeftAlone(): void
+    {
+        $this->top->markPlaying($this->clock->now());
+        $this->em->flush();
+        $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 0, isPlaying: false);
+
+        $result = null;
+        for ($attempt = 0; $attempt <= PlaybackSync::MAX_START_ATTEMPTS; ++$attempt) {
+            $this->clock->sleep(PlaybackSync::MAX_INTERVAL_SECONDS);
+            $result = $this->sync->syncIfDue($this->party);
+        }
+
+        self::assertTrue($this->party->isSpotifyQuiet($this->clock->now()));
+        self::assertStringContainsString('spielt nicht weiter', (string) $result?->message);
+        self::assertSame(
+            PlaybackSync::MAX_START_ATTEMPTS,
+            \count(array_filter($this->spotify->calls, static fn (array $c): bool => 'play' === $c[0])),
+            'Drei Anstösse, dann Ruhe.',
+        );
+    }
+
+    /** Mitten im Titel angehalten ist die Sache des Hosts – da mischt sich die Büchse nicht ein. */
+    public function testAWishThePlayerPausedInTheMiddleIsLeftPaused(): void
+    {
+        $this->top->markPlaying($this->clock->now());
+        $this->em->flush();
+        $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 60_000, isPlaying: false);
+
+        $this->sync->sync($this->party);
+
+        self::assertNotContains('play', $this->spotify->callNames());
+    }
+
     /** Der laufende Wunsch bleibt laufen; erst wenn er zweimal nicht mehr läuft, ist er durch. */
     public function testTheRunningWishIsSettledWhenThePlayerHasMovedOn(): void
     {

@@ -637,6 +637,24 @@ class PlaybackSync
         $this->entityManager->flush();
 
         try {
+            // Beim zweiten Versuch das Gerät ausdrücklich an sich nehmen. Ein Player, dem die
+            // Titel ausgegangen sind, nimmt ein „play“ an und spielt trotzdem weiter, was er
+            // schon hatte – im Log steht dann „Start nicht angekommen“, während der Vorgänger
+            // läuft. PUT /me/player ist der von Spotify vorgesehene Weg, ein Gerät wieder zu
+            // übernehmen; erst danach greift ein Startbefehl zuverlässig.
+            if (null !== $deviceId && $party->getFailedStarts() > 0) {
+                try {
+                    $this->spotify->transferPlayback($party->getHost(), $deviceId, false);
+                } catch (SpotifyApiException $e) {
+                    // Lehnt Spotify die Übergabe ab (etwa weil das Gerät längst aktiv ist),
+                    // bleibt es beim Startversuch: schlechter als ohne sie wird er nicht.
+                    $this->logger->notice('Taking the device over before the retry was refused', [
+                        'party' => $party->getCode(),
+                        'error' => $e->getMessage(),
+                    ]);
+                }
+            }
+
             $this->spotify->startPlayback($party->getHost(), $uris, null, $deviceId);
         } catch (\Throwable $e) {
             // Zurück in die Rangliste. Läuft der Titel trotzdem (Zeitüberschreitung ohne

@@ -110,6 +110,57 @@ final class SpotifyClientTest extends TestCase
         self::assertSame([], $log->warnings(), 'Ein ausgefuehrter Befehl ist keine Warnung wert.');
     }
 
+    /**
+     * Der Fehler vom 14.11.2026: Mit device_id im Aufruf behandelt Spotify ein „play“ wie eine
+     * Übergabe – es quittiert mit 204 und spielt weiter, was auf dem Gerät lag, statt die
+     * mitgeschickten Titel zu starten. Ohne den Parameter gilt „das aktive Gerät“, und das ist
+     * dasselbe Gerät: Die Kennung käme aus GET /me/player.
+     */
+    public function testPlayGoesToTheActiveDeviceWithoutNamingIt(): void
+    {
+        $seen = [];
+        $httpClient = new MockHttpClient(function (string $method, string $url, array $options) use (&$seen): MockResponse {
+            $seen = ['method' => $method, 'url' => $url, 'body' => $options['body'] ?? ''];
+
+            return new MockResponse('', ['http_code' => 204]);
+        });
+        $client = new SpotifyClient($httpClient, $this->tokenProvider($httpClient), $this->clock, new NullLogger());
+
+        $client->startPlayback($this->host(), ['spotify:track:'.str_repeat('a', 22)], null, 'device-1');
+
+        self::assertSame('PUT', $seen['method']);
+        self::assertSame(SpotifyClient::API_BASE.'/me/player/play', $seen['url'], 'Keine device_id im Aufruf.');
+        self::assertSame(
+            ['uris' => ['spotify:track:'.str_repeat('a', 22)]],
+            json_decode((string) $seen['body'], true),
+        );
+    }
+
+    /** Meldet Spotify kein aktives Gerät, wird ausdrücklich übergeben und noch einmal gestartet. */
+    public function testWithoutAnActiveDeviceThePlaybackIsHandedOverFirst(): void
+    {
+        $seen = [];
+        $noDevice = '{"error":{"status":404,"message":"Player command failed: No active device found","reason":"NO_ACTIVE_DEVICE"}}';
+        $httpClient = new MockHttpClient(function (string $method, string $url, array $options) use (&$seen, $noDevice): MockResponse {
+            $seen[] = $method.' '.$url.' '.($options['body'] ?? '');
+
+            return 1 === \count($seen)
+                ? new MockResponse($noDevice, ['http_code' => 404])
+                : new MockResponse('', ['http_code' => 204]);
+        });
+        $client = new SpotifyClient($httpClient, $this->tokenProvider($httpClient), $this->clock, new NullLogger());
+
+        $client->startPlayback($this->host(), ['spotify:track:'.str_repeat('a', 22)], null, 'device-1');
+
+        self::assertCount(3, $seen);
+        self::assertStringContainsString('/me/player/play', $seen[0]);
+        self::assertStringContainsString('/me/player ', $seen[1]);
+        self::assertStringContainsString('"device_ids":["device-1"]', $seen[1]);
+        self::assertStringContainsString('"play":false', $seen[1], 'Erst übernehmen, nicht losspielen.');
+        self::assertStringContainsString('/me/player/play', $seen[2]);
+        self::assertStringContainsString('"uris"', $seen[2]);
+    }
+
     /** Der von Spotify vorgesehene Weg, ein Gerät zu übernehmen: PUT /me/player. */
     public function testTransferSendsTheDeviceAndAsksForPlayback(): void
     {

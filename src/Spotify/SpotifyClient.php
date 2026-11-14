@@ -91,22 +91,45 @@ class SpotifyClient implements SpotifyApiInterface
         return PlaybackState::fromApi($data, $this->clock->now());
     }
 
+    /**
+     * Startet Titel – ohne device_id, und das ist der Kern dieser Methode.
+     *
+     * Spotifys Vorgabe ohne den Parameter ist „das gerade aktive Gerät“, und genau das ist
+     * gemeint: Die Kennung käme aus GET /me/player, bezeichnete also dasselbe Gerät. Mit ihr
+     * behandelt Spotify den Aufruf aber wie eine Übergabe und setzt fort, was dort lag.
+     *
+     * Im Prod-Log vom 14.11.2026 steht das viermal hintereinander: PUT /me/player/play mit
+     * device_id und {"uris":["…0ZZsMt85…"]}, quittiert mit 204 – und zwölf Sekunden später
+     * spielte der Player den vorher pausierten Titel weiter, nicht den gewünschten. Dass das
+     * Gerät Befehle annimmt, stand dabei nie in Frage: ein Gerät, aktiv, steuerbar.
+     *
+     * Deshalb geht der Befehl jetzt an „das aktive Gerät“. Nur wenn Spotify dann meldet, es
+     * gebe keines, wird ausdrücklich übergeben (PUT /me/player, der dafür vorgesehene Weg) und
+     * noch einmal gestartet.
+     */
     public function startPlayback(Host $host, array $uris = [], ?string $contextUri = null, ?string $deviceId = null): void
     {
-        $options = [];
-        if (null !== $deviceId) {
-            $options['query'] = ['device_id' => $deviceId];
-        }
         $body = [];
         if ([] !== $uris) {
             $body['uris'] = array_values($uris);
         } elseif (null !== $contextUri) {
             $body['context_uri'] = $contextUri;
         }
-        if ([] !== $body) {
-            $options['json'] = $body;
+        $options = [] === $body ? [] : ['json' => $body];
+
+        try {
+            $this->command($host, 'PUT', '/me/player/play', $options);
+        } catch (SpotifyApiException $e) {
+            if (null === $deviceId || !$e->isNoActiveDevice()) {
+                throw $e;
+            }
+
+            $this->logger->notice('No active device for play, taking the device over first', [
+                'device' => $deviceId,
+            ]);
+            $this->transferPlayback($host, $deviceId, false);
+            $this->command($host, 'PUT', '/me/player/play', $options);
         }
-        $this->command($host, 'PUT', '/me/player/play', $options);
     }
 
     public function skipToNext(Host $host, ?string $deviceId = null): void

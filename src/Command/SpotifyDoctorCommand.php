@@ -67,7 +67,7 @@ class SpotifyDoctorCommand extends Command
             'no-device',
             null,
             InputOption::VALUE_NONE,
-            'Den Startbefehl ohne device_id schicken (dann gilt „das aktive Gerät“)',
+            'Auch den Rückfall weglassen: keine Übergabe, wenn Spotify kein aktives Gerät meldet',
         );
         $this->addOption(
             'queue',
@@ -150,10 +150,12 @@ class SpotifyDoctorCommand extends Command
                 $io->text('Übergabe ohne Fehler angenommen.');
             }
 
+            // Der Aufruf selbst nennt kein Gerät mehr (siehe SpotifyClient::startPlayback);
+            // die Kennung ist nur noch der Rückfall, wenn Spotify kein aktives Gerät meldet.
             $io->text(sprintf(
-                'PUT /me/player/play mit %s%s',
+                'PUT /me/player/play mit %s an das aktive Gerät%s',
                 $uri,
-                null === $deviceId ? ' ohne device_id' : sprintf(' auf Gerät %s', $before?->deviceName ?? '(unbekannt)'),
+                null === $deviceId ? '' : sprintf(' (Rückfall: Übergabe an %s)', $before?->deviceName ?? '(unbekannt)'),
             ));
             $this->spotify->startPlayback($host, [$uri], null, $deviceId);
             $io->text('Spotify hat den Befehl ohne Fehler angenommen.');
@@ -170,7 +172,7 @@ class SpotifyDoctorCommand extends Command
             }
 
             $io->warning('Der Titel läuft nicht. Spotify hat den Befehl angenommen und nicht ausgeführt – genau der Fall aus dem Log.');
-            $io->text('Varianten: --no-device (ohne device_id) und --transfer (erst übergeben, dann starten).');
+            $io->text('Gegenprobe: --transfer (erst übergeben, dann starten) und --queue (einreihen statt starten).');
 
             return Command::FAILURE;
         } catch (SpotifyApiException $e) {

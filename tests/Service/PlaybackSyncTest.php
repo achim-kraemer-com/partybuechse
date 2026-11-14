@@ -613,6 +613,33 @@ final class PlaybackSyncTest extends KernelTestCase
         self::assertNotNull($this->sync->syncIfDue($this->party));
     }
 
+    /**
+     * Der Fall vom 14.11.2026: Der Player hatte unseren einzigen Titel ausgespielt, nahm jedes
+     * „play“ mit 204 an und spielte weiter, was er schon hatte. Nach einem solchen Fehlstart
+     * nimmt die Büchse das Gerät deshalb erst ausdrücklich an sich (PUT /me/player) und startet
+     * dann – der von Spotify vorgesehene Weg.
+     */
+    public function testAfterAFailedStartTheDeviceIsTakenOverBeforeTheNextTry(): void
+    {
+        $this->spotify->state = new PlaybackState('dev', 'Küche', false, 0, null, $this->clock->now());
+        $this->sync->sync($this->party);
+        self::assertNotContains('transfer', $this->spotify->callNames(), 'Der erste Versuch braucht das nicht.');
+
+        // Der Start kommt nicht an.
+        $this->clock->sleep(PlaybackSync::STARTUP_SECONDS);
+        $this->sync->sync($this->party);
+        self::assertSame(1, $this->party->getFailedStarts());
+
+        // Der nächste Versuch nimmt das Gerät zuerst an sich.
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+        $this->sync->sync($this->party);
+
+        self::assertSame(['transfer', 'dev', false], $this->spotify->calls[array_search('transfer', $this->spotify->callNames(), true)]);
+        $names = $this->spotify->callNames();
+        $transferAt = array_search('transfer', $names, true);
+        self::assertSame('play', $names[$transferAt + 1], 'Erst übernehmen, dann starten.');
+    }
+
     /** Läuft der Wunsch doch an, ist das Zählwerk wieder bei null. */
     public function testAWishThatPlaysClearsTheTrouble(): void
     {

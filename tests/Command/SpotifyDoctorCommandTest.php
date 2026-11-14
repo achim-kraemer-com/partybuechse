@@ -107,12 +107,17 @@ final class SpotifyDoctorCommandTest extends KernelTestCase
         self::assertStringContainsString('Übergabe', $tester->getDisplay());
     }
 
-    public function testWithoutDeviceItSendsNoDeviceId(): void
+    /**
+     * Der Startbefehl nennt kein Gerät mehr (SpotifyClient::startPlayback); --no-device lässt
+     * zusätzlich den Rückfall weg, also die Übergabe, falls Spotify kein aktives Gerät meldet.
+     */
+    public function testWithoutDeviceItAlsoDropsTheHandoverFallback(): void
     {
         $tester = $this->tester();
         $tester->execute(['--play' => null, '--no-device' => true, '--wait' => '0']);
 
-        self::assertStringContainsString('ohne device_id', $tester->getDisplay());
+        self::assertStringContainsString('an das aktive Gerät', $tester->getDisplay());
+        self::assertStringNotContainsString('Rückfall', $tester->getDisplay());
         self::assertSame([], array_filter($this->spotify->calls, static fn (array $c): bool => 'transfer' === $c[0]));
     }
 

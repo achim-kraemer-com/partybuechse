@@ -210,6 +210,13 @@ zusammen (alle drei in `PlaybackSyncTest`, der ganze Abend in `PartyNightTest`):
   Quelle und meldet gern noch den vorherigen Titel. Ein einziger solcher Blick hakte den
   laufenden Wunsch ab und startete mitten im Lied den nächsten – und mit dem ging es genauso
   weiter.
+- **Den Startbefehl nicht an ein Gerät adressieren.** `PUT /me/player/play` mit `device_id`
+  behandelt Spotify wie eine Übergabe: Es quittiert mit 204 und spielt weiter, was auf dem Gerät
+  lag, statt die mitgeschickten Titel zu starten – im Prod-Log vom 14.11.2026 viermal
+  hintereinander, auf einem Gerät, das aktiv und steuerbar war. Ohne den Parameter gilt „das
+  aktive Gerät“, und das ist dasselbe Gerät: Die Kennung käme aus `GET /me/player`. Kommt ein
+  Start trotzdem nicht an, nimmt die Büchse das Gerät beim nächsten Versuch ausdrücklich an sich
+  (`PUT /me/player`) und startet erst dann.
 
 ### Warum nichts mehr eingereiht wird
 

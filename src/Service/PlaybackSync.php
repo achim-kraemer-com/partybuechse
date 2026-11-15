@@ -154,6 +154,14 @@ class PlaybackSync
     private const STALLED_MS = 2_000;
 
     /**
+     * So weit springt die Büchse höchstens durch die Warteschlange des Kontos.
+     *
+     * Jeder Sprung ist ein Aufruf bei Spotify. Liegt dort mehr, als diese Grenze zulässt, läuft
+     * eben erst etwas Fremdes – der nächste Durchgang holt den Player zurück.
+     */
+    private const MAX_QUEUE_SKIPS = 5;
+
+    /**
      * So weit darf ein Titel gelaufen sein, damit er noch als „fängt gerade von vorn an“ gilt.
      *
      * Geht einem Player der Zusammenhang aus, hören manche nicht auf, sondern beginnen den
@@ -807,8 +815,7 @@ class PlaybackSync
             if (null !== $playlistUri) {
                 $this->spotify->startPlayback($party->getHost(), [], $playlistUri, $deviceId, 0);
             } elseif ($viaQueue) {
-                $this->spotify->addToQueue($party->getHost(), $wish->getSpotifyUri());
-                $this->spotify->skipToNext($party->getHost());
+                $this->jumpToQueuedWish($party, $wish);
             } else {
                 $this->spotify->startPlayback($party->getHost(), $uris, null, $deviceId);
             }
@@ -840,6 +847,53 @@ class PlaybackSync
         ]);
 
         return [sprintf('%s: %s', $what, $this->label($wish))];
+    }
+
+    /**
+     * Reiht den Wunsch ein und springt zu ihm – auch wenn in der Warteschlange etwas liegt.
+     *
+     * Die Warteschlange des Kontos ist eine Reihe: Was dort schon liegt, läuft vor dem
+     * eingereihten Titel. Ein einzelnes „next“ landete deshalb auf einem fremden Titel – am
+     * 15.11.2026 lief so ein falsches Lied, obwohl die Büchse ihren Wunsch eingereiht hatte.
+     * Dort hineingekommen war er aus einer Diagnose; im Betrieb reicht ein Titel, den der Host
+     * selbst eingereiht hat.
+     *
+     * Herausnehmen kann die Web-API nichts. Also nachsehen, an welcher Stelle der Wunsch
+     * gelandet ist, und so weit springen. Was davor lag, ist danach auch aus der Reihe – ein
+     * Bruchteil einer Sekunde lang zu hören, aber es liegt nicht mehr herum.
+     */
+    private function jumpToQueuedWish(Party $party, Suggestion $wish): void
+    {
+        $host = $party->getHost();
+        $this->spotify->addToQueue($host, $wish->getSpotifyUri());
+
+        $ahead = 0;
+        try {
+            foreach ($this->spotify->getQueue($host) as $position => $track) {
+                if ($track->uri === $wish->getSpotifyUri()) {
+                    $ahead = min($position, self::MAX_QUEUE_SKIPS);
+                    break;
+                }
+            }
+        } catch (SpotifyApiException $e) {
+            // Ohne den Blick in die Warteschlange bleibt es beim einfachen Sprung.
+            $this->logger->notice('Could not read the queue before skipping into it', [
+                'party' => $party->getCode(),
+                'error' => $e->getMessage(),
+            ]);
+        }
+
+        for ($skip = 0; $skip <= $ahead; ++$skip) {
+            $this->spotify->skipToNext($host);
+        }
+
+        if ($ahead > 0) {
+            $this->logger->info('Skipped past what was waiting in the account queue', [
+                'party' => $party->getCode(),
+                'ahead' => $ahead,
+                'wish' => $wish->getSpotifyUri(),
+            ]);
+        }
     }
 
     /** Hakt ab, was die Büchse zuletzt gestartet hat. */

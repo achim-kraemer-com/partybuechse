@@ -813,6 +813,37 @@ final class PlaybackSyncTest extends KernelTestCase
     }
 
     /**
+     * Das falsche Lied vom 15.11.2026: Die Warteschlange des Kontos ist eine Reihe. Lag dort
+     * noch etwas, lief das nach dem Sprung – nicht der eingereihte Wunsch. Also nachsehen, an
+     * welcher Stelle er gelandet ist, und so weit springen.
+     */
+    public function testTheJumpGoesPastWhatWasAlreadyWaitingInTheQueue(): void
+    {
+        $this->withoutPlaylist();
+        // Ein fremder Titel liegt schon in der Warteschlange, dahinter landet unser Wunsch.
+        $this->spotify->queue = [Fixtures::track('x', 'Fremd')];
+        $this->spotify->tracks[$this->top->getSpotifyUri()] = $this->top->toTrackInfo();
+
+        $this->spotify->state = new PlaybackState('dev', 'Küche', false, 0, null, $this->clock->now());
+        $this->sync->sync($this->party);
+        $this->clock->sleep(PlaybackSync::STARTUP_SECONDS);
+        $this->sync->sync($this->party);
+        self::assertTrue($this->party->usesQueueFallback());
+
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+        $this->sync->sync($this->party);
+
+        $names = $this->spotify->callNames();
+        $queueAt = array_search('queue', $names, true);
+        self::assertNotFalse($queueAt);
+        self::assertSame(
+            2,
+            \count(array_filter(\array_slice($names, $queueAt), static fn (string $n): bool => 'next' === $n)),
+            'Zweimal springen: über den fremden Titel hinweg auf den Wunsch.',
+        );
+    }
+
+    /**
      * Und darauf muss die Büchse nicht acht Sekunden warten: Spielt der Player den Wunsch
      * wieder von vorn, den sie eben abgehakt hat, ist der Startbefehl verworfen. Gleich nach
      * einer Übernahme zeigt er den alten Titel noch kurz – aber an dessen Ende, nicht von vorn.

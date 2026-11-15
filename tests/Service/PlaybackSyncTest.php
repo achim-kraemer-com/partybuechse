@@ -353,6 +353,25 @@ final class PlaybackSyncTest extends KernelTestCase
         );
     }
 
+    /**
+     * Eine Drosselung ist keine Absage: Sonst liefe die Party den Rest des Abends über die
+     * Krücke, obwohl die Playlist längst wieder ginge.
+     */
+    public function testAThrottledPlaylistIsTriedAgainNextTime(): void
+    {
+        $this->spotify->failPlaylist = new SpotifyApiException('Too many requests', 429, null, null, 1);
+        $this->spotify->state = new PlaybackState('dev', 'Küche', false, 0, null, $this->clock->now());
+
+        $this->sync->sync($this->party);
+
+        self::assertFalse($this->party->getHost()->isWishPlaylistRefused(), 'Nicht aufgegeben.');
+        self::assertContains(
+            ['play', [$this->top->getSpotifyUri(), $this->second->getSpotifyUri()], null],
+            $this->spotify->calls,
+            'Diesmal eben einzeln.',
+        );
+    }
+
     /** Hat der Host die Playlist gelöscht, legt die Büchse eine neue an. */
     public function testADeletedPlaylistIsCreatedAgain(): void
     {

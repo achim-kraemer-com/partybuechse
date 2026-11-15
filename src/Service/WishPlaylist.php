@@ -64,6 +64,15 @@ class WishPlaylist
             $this->spotify->replacePlaylistTracks($host, $id, $uris);
         } catch (SpotifyApiException $e) {
             return $this->giveUp($host, $e);
+        } catch (\Throwable $e) {
+            // Zeitüberschreitung, Netz weg: Diesmal nichts, aber kein Grund, den Weg
+            // aufzugeben. Der Startbefehl geht gleich einzeln hinaus.
+            $this->logger->warning('Could not write the wish playlist this time', [
+                'host' => $host->getSpotifyUserId(),
+                'error' => $e->getMessage(),
+            ]);
+
+            return null;
         }
 
         return 'spotify:playlist:'.$id;
@@ -96,16 +105,29 @@ class WishPlaylist
             return null;
         }
 
-        // Alles andere ist eine Absage, meistens die fehlende Berechtigung. Jeden Durchgang
-        // dagegen zu laufen hiesse, Spotifys Kontingent für eine Antwort zu verbrennen, die
-        // sich erst mit einer neuen Anmeldung ändert.
-        $this->logger->warning('Spotify refuses the wish playlist, falling back to single tracks', [
+        // Eine fehlende Berechtigung ändert sich erst mit einer neuen Anmeldung. Jeden
+        // Durchgang dagegen zu laufen hiesse, Spotifys Kontingent für eine Antwort zu
+        // verbrennen, die feststeht.
+        if (\in_array($e->statusCode, [401, 403], true)) {
+            $this->logger->warning('Spotify refuses the wish playlist, falling back to single tracks', [
+                'host' => $host->getSpotifyUserId(),
+                'status' => $e->statusCode,
+                'error' => $e->getMessage(),
+            ]);
+            $host->refuseWishPlaylist();
+            $this->entityManager->flush();
+
+            return null;
+        }
+
+        // Alles andere kann vorübergehen – eine Drosselung (429), ein Fehler bei Spotify. Das
+        // darf den Weg nicht dauerhaft abschalten: Dann liefe die Party den Rest des Abends
+        // über die Krücke, obwohl die Playlist längst wieder ginge.
+        $this->logger->warning('The wish playlist did not work this time', [
             'host' => $host->getSpotifyUserId(),
             'status' => $e->statusCode,
             'error' => $e->getMessage(),
         ]);
-        $host->refuseWishPlaylist();
-        $this->entityManager->flush();
 
         return null;
     }

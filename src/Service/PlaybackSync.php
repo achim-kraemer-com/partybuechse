@@ -339,7 +339,7 @@ class PlaybackSync
             if (null !== $settlement->problem) {
                 // Der Startbefehl ist nicht angekommen. Jetzt den nächsten Wunsch zu starten
                 // hieße, ihn genauso zu verheizen; der Host muss das Gerät wecken.
-                $party->setSync(Party::SYNC_ERROR, $settlement->problem, $now);
+                $party->setSync(Party::SYNC_ERROR, $settlement->problem, $this->clock->now());
                 $this->entityManager->flush();
                 $this->logger->info('Party sync', ['party' => $party->getCode(), 'actions' => $actions]);
 
@@ -356,7 +356,11 @@ class PlaybackSync
         }
 
         $message = [] === $actions ? null : implode(' · ', $actions);
-        $party->setSync(Party::SYNC_OK, $message, $now);
+        // Die Endzeit, nicht die Startzeit: Ein Durchgang dauert zwei Spotify-Aufrufe, und
+        // trug er sich mit seinem Beginn ein, war er beim Verlassen des Locks schon wieder
+        // „fällig“. Am 15.11.2026 starteten so zwei überlappende Cron-Läufe zwei Wünsche
+        // 33 Millisekunden hintereinander – der erste war damit verheizt.
+        $party->setSync(Party::SYNC_OK, $message, $this->clock->now());
         $this->entityManager->flush();
 
         if ([] !== $actions) {
@@ -866,7 +870,7 @@ class PlaybackSync
             $pause = $e->retryAfter ?? ($e->isQuotaExceeded() ? self::QUOTA_PAUSE_SECONDS : SpotifyApiException::DEFAULT_RETRY_AFTER);
             $party->quietenSpotify($now->modify(sprintf('+%d seconds', $pause)));
         }
-        $party->setSync(Party::SYNC_ERROR, $e->userMessage(), $now);
+        $party->setSync(Party::SYNC_ERROR, $e->userMessage(), $this->clock->now());
         $this->entityManager->flush();
 
         return new SyncResult(Party::SYNC_ERROR, $e->userMessage(), $actions);

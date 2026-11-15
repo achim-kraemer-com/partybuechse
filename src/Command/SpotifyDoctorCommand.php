@@ -8,9 +8,11 @@ use App\Entity\Host;
 use App\Repository\HostRepository;
 use App\Repository\PartyRepository;
 use App\Repository\SuggestionRepository;
+use App\Service\WishPlaylist;
 use App\Spotify\PlaybackState;
 use App\Spotify\SpotifyApiException;
 use App\Spotify\SpotifyApiInterface;
+use Doctrine\ORM\EntityManagerInterface;
 use Psr\Clock\ClockInterface;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
@@ -50,6 +52,7 @@ class SpotifyDoctorCommand extends Command
         private readonly PartyRepository $parties,
         private readonly SuggestionRepository $suggestions,
         private readonly ClockInterface $clock,
+        private readonly EntityManagerInterface $entityManager,
     ) {
         parent::__construct();
     }
@@ -80,6 +83,12 @@ class SpotifyDoctorCommand extends Command
             null,
             InputOption::VALUE_NONE,
             'Prüfen, ob der Körper eines Schreibaufrufs bei Spotify ankommt (ändert nichts an der Wiedergabe)',
+        );
+        $this->addOption(
+            'playlist',
+            null,
+            InputOption::VALUE_NONE,
+            'Die Wunsch-Playlist anlegen und melden, was Spotify dazu sagt (ändert nichts an der Wiedergabe)',
         );
         $this->addOption(
             'transfer',
@@ -121,6 +130,10 @@ class SpotifyDoctorCommand extends Command
 
             if ($input->getOption('probe')) {
                 return $this->probeBody($io, $host);
+            }
+
+            if ($input->getOption('playlist')) {
+                return $this->probePlaylist($io, $host);
             }
 
             $play = $input->getOption('play');
@@ -190,6 +203,45 @@ class SpotifyDoctorCommand extends Command
 
             return Command::FAILURE;
         }
+    }
+
+    /**
+     * Legt die Wunsch-Playlist an und sagt, was Spotify dazu antwortet.
+     *
+     * Am 15.11.2026 blieb sie bei „403 Forbidden“, obwohl das Token
+     * „playlist-modify-private“ nachweislich trug (im Log: granted, missing: []). Diese Probe
+     * macht den Aufruf allein und zeigt die Antwort – und sie hebt den Vermerk auf, mit dem
+     * sich der Host die Absage gemerkt hat, damit überhaupt noch einmal gefragt wird.
+     */
+    private function probePlaylist(SymfonyStyle $io, Host $host): int
+    {
+        $io->section('Wunsch-Playlist');
+        $io->definitionList(
+            ['Konto in der Datenbank' => $host->getSpotifyUserId()],
+            ['Playlist bisher' => $host->getWishPlaylistId() ?? '(keine)'],
+            ['Abgelehnt vermerkt' => $host->isWishPlaylistRefused() ? 'ja' : 'nein'],
+        );
+
+        $host->forgetWishPlaylist();
+        $this->entityManager->flush();
+
+        $io->text(sprintf('POST /users/%s/playlists', $host->getSpotifyUserId()));
+
+        try {
+            $id = $this->spotify->createPlaylist($host, WishPlaylist::NAME, WishPlaylist::DESCRIPTION);
+        } catch (SpotifyApiException $e) {
+            $io->error(sprintf('HTTP %s: %s', $e->statusCode ?? '?', $e->getMessage()));
+            $io->text('Die Begründung steht als „body“ in var/log/prod-*.log, Zeile „Spotify API error“.');
+
+            return Command::FAILURE;
+        }
+
+        $host->setWishPlaylistId($id);
+        $this->entityManager->flush();
+
+        $io->success(sprintf('Playlist angelegt: %s. Die Partybüchse spielt ab jetzt daraus.', $id));
+
+        return Command::SUCCESS;
     }
 
     /**

@@ -373,6 +373,10 @@ class SpotifyClient implements SpotifyApiInterface
             'message' => $message,
             'reason' => $reason,
             'retryAfter' => $retryAfter,
+            // Der Anfang des Koerpers, denn „message“ ist manchmal nur „Forbidden“ – und dann
+            // steht die Begründung, wenn überhaupt, daneben. Am 15.11.2026 kostete das eine
+            // Stunde: Die Wunsch-Playlist blieb bei 403, obwohl die Berechtigung erteilt war.
+            'body' => $this->excerpt($response->getContent(false)),
         ]);
 
         return new SpotifyApiException($message, $status, $reason, null, $retryAfter);

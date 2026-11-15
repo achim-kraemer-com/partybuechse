@@ -472,6 +472,9 @@ class PlaybackSync
                 // einziger Wunsch zu hören war.
                 $running->reopen();
                 $attempt = $party->countFailedStart();
+                // Dieser Player nimmt kein „play“ mit Titeln an. Ab jetzt gehen Wünsche über
+                // die Warteschlange, sonst kostet jeder Wechsel wieder drei Versuche.
+                $party->useQueueFallback();
                 $this->logger->warning('The started wish never reached the player', [
                     'party' => $party->getCode(),
                     'wish' => $running->getSpotifyUri(),
@@ -524,7 +527,7 @@ class PlaybackSync
         // Derselbe Wunsch noch einmal, von vorn: Geht diesem Player der Zusammenhang aus, hört
         // er nicht auf, sondern beginnt den letzten Titel wieder. Gewünscht hat das niemand –
         // am 14.11.2026 lief so ein Wunsch dreimal hintereinander, sechs Minuten am Stück.
-        if (null === $running && !$fromOurList && null !== $current && $state->progressMs <= self::RESTART_MS) {
+        if (null === $running && !$fromOurList && $this->startsFromTheTop($state)) {
             $again = $this->suggestions->findLastPlayedByUri($party, $current->uri);
             if (null !== $again && $this->justPlayed($again, $now)) {
                 $actions[] = sprintf('Noch einmal von vorn: %s', $this->label($again));
@@ -558,13 +561,29 @@ class PlaybackSync
     {
         $current = $state->track;
 
-        if (null === $current || $state->progressMs > self::RESTART_MS) {
+        if (null === $current || !$this->startsFromTheTop($state)) {
             return false;
         }
 
         $again = $this->suggestions->findLastPlayedByUri($party, $current->uri);
 
         return null !== $again && $this->justPlayed($again, $now);
+    }
+
+    /**
+     * Steht der Player am Anfang des Titels, den er zeigt?
+     *
+     * Nicht nur „unter RESTART_MS“: Bei einem Titel von 24 Sekunden liegt auch dessen Ende
+     * darunter, und dann hielt die Büchse jede Übernahme für einen Neubeginn (gefangen von
+     * PartyNightTest). Also zusätzlich: Es muss mehr als die Hälfte übrig sein.
+     */
+    private function startsFromTheTop(PlaybackState $state): bool
+    {
+        $current = $state->track;
+
+        return null !== $current
+            && $state->progressMs <= self::RESTART_MS
+            && $state->progressMs * 2 < $current->durationMs;
     }
 
     /** Hat die Büchse diesen Wunsch gerade erst abgehakt? */
@@ -772,7 +791,7 @@ class PlaybackSync
         // einen Titel ein und springt sofort hinein; liegen bleibt nichts. Nur das Netz aus
         // PRELOAD fällt auf diesem Weg weg – dafür erkennt settle() den Titel, der von vorn
         // beginnt, und holt den Player zurück.
-        $viaQueue = $party->getFailedStarts() > 0;
+        $viaQueue = $party->usesQueueFallback();
 
         try {
             if ($viaQueue) {

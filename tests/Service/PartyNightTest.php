@@ -184,6 +184,29 @@ final class PartyNightTest extends KernelTestCase
     }
 
     /**
+     * Und derselbe Abend auf dem Gerät vom 15.11.2026, das sich seinen Zusammenhang nicht
+     * ersetzen lässt: Jedes „play“ mit Titeln wird quittiert und verworfen, und gehen ihm die
+     * Titel aus, beginnt er den letzten wieder. So lief dort ein Wunsch dreimal hintereinander
+     * und die Liste stand still.
+     *
+     * Die Büchse merkt sich das nach dem ersten verworfenen Start (party.queue_fallback) und
+     * reiht von da an ein, statt zu starten.
+     */
+    public function testTheListAlsoPlaysOnAPlayerThatRejectsEveryPlayCommand(): void
+    {
+        $this->player->keepsItsOwnContext = true;
+
+        $this->night(seconds: 240);
+
+        // Der letzte Wunsch läuft bei diesem Player weiter von vorn, wenn die Liste leer ist:
+        // Dann hat die Büchse nichts mehr, womit sie ihn ersetzen könnte. Dagegen hilft nur ein
+        // neuer Wunsch – oder eine Fallback-Playlist, die dieser Player allerdings genauso
+        // verwirft wie jedes andere „play“, solange er spielt.
+        $this->assertTheListWasPlayed(lastKeepsRunning: true);
+        self::assertTrue($this->party->usesQueueFallback(), 'Und sie weiss jetzt, womit sie es zu tun hat.');
+    }
+
+    /**
      * Die Rangliste entscheidet im Moment des Wechsels: Eine Stimme, die während des laufenden
      * Titels eintrifft, zählt noch für den nächsten.
      */
@@ -230,7 +253,7 @@ final class PartyNightTest extends KernelTestCase
      * ausser nach dem letzten Wunsch, wo die Liste leer ist und ohne Fallback-Playlist
      * niemandem mehr etwas zusteht.
      */
-    private function assertTheListWasPlayed(): void
+    private function assertTheListWasPlayed(bool $lastKeepsRunning = false): void
     {
         $runs = $this->player->heardRuns();
         $wishRuns = [];
@@ -263,8 +286,13 @@ final class PartyNightTest extends KernelTestCase
             );
         }
 
-        foreach ($this->wishes as $wish) {
-            self::assertSame(SuggestionStatus::Played, $wish->getStatus());
+        foreach ($this->wishes as $n => $wish) {
+            $last = $n === array_key_last($this->wishes);
+            self::assertSame(
+                $lastKeepsRunning && $last ? SuggestionStatus::Playing : SuggestionStatus::Played,
+                $wish->getStatus(),
+                sprintf('Wunsch %d', $n),
+            );
         }
     }
 

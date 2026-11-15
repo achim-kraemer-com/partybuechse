@@ -216,6 +216,18 @@ zusammen (alle drei in `PlaybackSyncTest`, der ganze Abend in `PartyNightTest`):
   ein `play` **ohne** Titel – das heisst „weiterspielen“. Springt er dreimal nicht an, ist Ruhe
   (sonst wäre es wieder ein Aufruf alle zehn Sekunden). Mitten im Titel angehalten bleibt
   dagegen angehalten: Das ist die Sache des Hosts.
+- **Einen Player, der sein „play“ verwirft, über die Warteschlange bedienen.** Auf dem Gerät des
+  Hosts (15.11.2026) wurde jedes `PUT /me/player/play` mit `uris` mit 204 quittiert und
+  verworfen, sobald der Player auf einem Zusammenhang aus einzelnen Titeln stand – statt zu
+  wechseln begann er den letzten Titel wieder. Aus einer Playlist heraus wirkte dasselbe
+  Kommando jedes Mal; neun von neun Fällen im Log passen auf diese Regel. Angekommen ist
+  `POST /me/player/queue` (Daten in der Query, nicht im Körper) mit anschliessendem
+  `/me/player/next`. Nach dem ersten verworfenen Start merkt sich die Party das
+  (`party.queue_fallback`) und reiht von da an genau einen Titel ein und springt hinein – so
+  bleibt die Büchse der DJ, und in der Warteschlange liegt nichts herum. Nicht geholfen haben:
+  `device_id` weglassen, eine ausdrückliche Geräteübergabe, „Titel wiederholen“ (stand auf
+  `off`) – und der Körper kommt bei Spotify an (`app:spotify:doctor --probe` antwortet
+  `404 Device not found`).
 - **Den Startbefehl nicht an ein Gerät adressieren.** `PUT /me/player/play` mit `device_id`
   behandelt Spotify wie eine Übergabe: Es quittiert mit 204 und spielt weiter, was auf dem Gerät
   lag, statt die mitgeschickten Titel zu starten – im Prod-Log vom 14.11.2026 viermal
@@ -305,6 +317,7 @@ docker/, Dockerfile, compose.yaml   Container für Test und Hosting
 - Hat der Host in Spotify selbst Titel eingereiht, laufen die vor dem mitgegebenen Nachfolger an: Die Warteschlange des Kontos hat Vorrang, und herausnehmen kann die Web-API sie nicht. Die Büchse holt den Player am nächsten Durchgang zurück.
 - Läuft die Wunschliste leer und ist keine Fallback-Playlist eingetragen, spielt Spotify von sich aus weiter (Autoplay). Ein neuer Wunsch übernimmt am Ende des laufenden Titels.
 - Einen Titel, den Spotify beim Start überspringt (im Land des Kontos nicht verfügbar), hakt die Büchse ab, statt ihn immer wieder oben auf die Liste zu legen.
+- Auf einem Player, der sein „play“ verwirft (siehe oben), läuft der **letzte** Wunsch der Liste immer wieder von vorn, sobald nichts mehr offen ist: Die Büchse hat dann nichts, womit sie ihn ersetzen könnte, und eine Fallback-Playlist verwirft dieser Player genauso. Dagegen hilft ein weiterer Wunsch.
 - Episoden/Podcasts werden angezeigt, aber nicht als Wunsch angeboten.
 - Es gibt genau ein Host-Konto (aus der Umgebung). Mehrere Hosts bräuchten eine Benutzertabelle.
 

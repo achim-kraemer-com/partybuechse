@@ -718,6 +718,8 @@ final class PlaybackSyncTest extends KernelTestCase
         $this->sync->sync($this->party);
         self::assertSame(1, $this->party->getFailedStarts());
 
+        self::assertTrue($this->party->usesQueueFallback(), 'Und das bleibt vermerkt.');
+
         // Der nächste Versuch nimmt den anderen Weg.
         $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
         $this->sync->sync($this->party);
@@ -758,6 +760,45 @@ final class PlaybackSyncTest extends KernelTestCase
         self::assertSame(Party::SYNC_ERROR, $result->status);
         self::assertSame(SuggestionStatus::Open, $this->second->getStatus(), 'Zurück in die Liste.');
         self::assertSame(1, $this->party->getFailedStarts(), 'Und der andere Weg ist dran.');
+    }
+
+    /**
+     * Der Vermerk bleibt, auch wenn der Wunsch dann läuft.
+     *
+     * Vorher kostete jeder Wechsel drei Versuche und zwölf Sekunden: Nach einem geglückten
+     * Start über die Warteschlange stand das Zählwerk wieder auf null, und der nächste Wechsel
+     * probierte es erneut mit „play“ – das dieser Player nicht annimmt.
+     */
+    public function testAPlayerThatNeedsTheQueueKeepsGettingIt(): void
+    {
+        $this->spotify->state = new PlaybackState('dev', 'Küche', false, 0, null, $this->clock->now());
+        $this->sync->sync($this->party);
+        $this->clock->sleep(PlaybackSync::STARTUP_SECONDS);
+        $this->sync->sync($this->party);
+        self::assertTrue($this->party->usesQueueFallback());
+
+        // Der Wunsch läuft jetzt wirklich – die Störung ist vorbei, der Vermerk bleibt.
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+        $this->sync->sync($this->party);
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+        $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 1_000, isPlaying: true);
+        $this->sync->sync($this->party);
+
+        self::assertSame(0, $this->party->getFailedStarts(), 'Das Zählwerk ist zurückgesetzt.');
+        self::assertTrue($this->party->usesQueueFallback(), 'Der Weg bleibt aber der andere.');
+
+        // Und der nächste Wechsel geht wieder über die Warteschlange, nicht über play.
+        $before = \count(array_filter($this->spotify->callNames(), static fn (string $n): bool => 'play' === $n));
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+        $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 199_000, isPlaying: true);
+        $this->sync->sync($this->party);
+
+        self::assertContains('queue', $this->spotify->callNames());
+        self::assertSame(
+            $before,
+            \count(array_filter($this->spotify->callNames(), static fn (string $n): bool => 'play' === $n)),
+            'Kein weiteres play, das wieder verworfen würde.',
+        );
     }
 
     /** Läuft der Wunsch doch an, ist das Zählwerk wieder bei null. */

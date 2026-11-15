@@ -36,6 +36,19 @@ final class SpotifyPlayerSimulator implements SpotifyApiInterface
     /** So alt ist die Antwort von GET /me/player. */
     public int $lagSeconds = 0;
 
+    /**
+     * Der Player vom 15.11.2026: Er lässt sich seinen Zusammenhang nicht ersetzen.
+     *
+     * Zwei Eigenheiten, beide im Prod-Log nachgemessen:
+     *  - Ein „play“ mit Titeln wird quittiert und verworfen, solange er spielt. Nur aus dem
+     *    Stand heraus (oder aus einer Playlist, deren Titel gerade endet) wirkt es.
+     *  - Gehen ihm die Titel aus, hört er nicht auf und sucht sich auch nichts aus: Er beginnt
+     *    den letzten Titel wieder.
+     *
+     * Einreihen und hineinspringen nimmt er an – darauf baut der Rückfall in PlaybackSync.
+     */
+    public bool $keepsItsOwnContext = false;
+
     /** @var string[] eine Sekunde Musik pro Eintrag */
     public array $heard = [];
 
@@ -137,6 +150,10 @@ final class SpotifyPlayerSimulator implements SpotifyApiInterface
     {
         $this->calls[] = ['play', array_values($uris), $contextUri];
 
+        if ($this->keepsItsOwnContext && $this->playing && [] !== $uris) {
+            return; // quittiert und verworfen
+        }
+
         if ([] !== $uris) {
             $this->context = array_values($uris);
         } elseif (null !== $contextUri) {
@@ -178,10 +195,17 @@ final class SpotifyPlayerSimulator implements SpotifyApiInterface
         $this->calls[] = ['transfer', $deviceId, $play];
     }
 
+    /**
+     * Reiht ein – und zwar direkt hinter den laufenden Titel.
+     *
+     * Die Warteschlange des Kontos hat Vorrang vor dem Zusammenhang: Was dort liegt, läuft als
+     * Nächstes, noch vor dem Rest der mitgegebenen Titel. Am Ende angehängt (so stand es hier
+     * zuerst) landete ein „einreihen und hineinspringen“ beim falschen Titel.
+     */
     public function addToQueue(Host $host, string $uri, ?string $deviceId = null): void
     {
         $this->calls[] = ['queue', $uri];
-        $this->context[] = $uri;
+        array_splice($this->context, $this->index + 1, 0, [$uri]);
     }
 
     public function getQueue(Host $host): array
@@ -206,6 +230,14 @@ final class SpotifyPlayerSimulator implements SpotifyApiInterface
         $this->progressMs = 0;
 
         if (!isset($this->context[$this->index])) {
+            if ($this->keepsItsOwnContext) {
+                // Dieser Player beginnt den letzten Titel wieder, statt aufzuhören.
+                --$this->index;
+                $this->playing = true;
+
+                return;
+            }
+
             $this->context = [self::AUTOPLAY_URI];
             $this->index = 0;
         }

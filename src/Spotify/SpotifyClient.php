@@ -245,11 +245,17 @@ class SpotifyClient implements SpotifyApiInterface
         $response = $this->send($host, $method, $path, $options);
         $status = $response->getStatusCode();
 
-        // 204 heisst „ausgeführt“. Alles andere unter 400 heisst nur „angenommen“: 202 etwa steht
-        // für ein Gerät, das Spotify gerade nicht erreicht – der Befehl verfällt dann still.
-        // Ohne diese Zeile stand im Log, dass die Büchse gestartet hat, aber nie, was Spotify
-        // dazu gesagt hat.
-        if (204 !== $status) {
+        // 204 und 200 heissen beide „ausgeführt“.
+        //
+        // Dass 200 dazugehört, hat der 15.11.2026 gezeigt: POST /me/player/queue und
+        // /me/player/next antworten auf diesem Konto mit 200 und einem undurchsichtigen Körper
+        // („akfsJ0SfpGA5BlJqBlN5eT74uDU“, offenbar eine Vorgangskennung) – und sie werden
+        // ausgeführt, die Musik wechselte. Diese Zeile schrieb deshalb bei jedem Wechsel eine
+        // Warnung, die nicht stimmte, und Plesk schickte sie als E-Mail.
+        //
+        // Übrig bleibt, wofür die Prüfung gedacht war: 202 steht für ein Gerät, das Spotify
+        // gerade nicht erreicht – dieser Befehl verfällt still.
+        if (204 !== $status && 200 !== $status) {
             $this->logger->warning('Spotify accepted a player command without carrying it out', [
                 'path' => $path,
                 'status' => $status,

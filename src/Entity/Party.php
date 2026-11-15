@@ -92,6 +92,23 @@ class Party
     #[ORM\Column(options: ['default' => 0])]
     private int $failedStarts = 0;
 
+    /**
+     * Dieser Player nimmt kein „play“ mit Titeln an – Wünsche gehen über die Warteschlange.
+     *
+     * Am 15.11.2026 verwarf das Gerät des Hosts jedes PUT /me/player/play mit uris, sobald es
+     * auf einem Zusammenhang aus einzelnen Titeln stand: quittiert mit 204, und statt zu
+     * wechseln begann es den letzten Titel wieder. Was ankam, war POST /me/player/queue (Daten
+     * in der Query) mit anschliessendem /me/player/next.
+     *
+     * Ohne diesen Vermerk kostete jeder Wechsel drei Versuche und zwölf Sekunden, in denen der
+     * vorherige Titel von vorn lief: Nach einem geglückten Start über die Warteschlange stand
+     * das Zählwerk wieder auf null, und der nächste Wechsel probierte es erneut mit „play“.
+     *
+     * Eine Eigenschaft des Players, nicht eine Störung: clearPlaybackTrouble() löscht sie nicht.
+     */
+    #[ORM\Column(options: ['default' => false])]
+    private bool $queueFallback = false;
+
     #[ORM\Column(type: Types::DATETIME_IMMUTABLE)]
     private \DateTimeImmutable $createdAt;
 
@@ -259,6 +276,19 @@ class Party
     public function getFailedStarts(): int
     {
         return $this->failedStarts;
+    }
+
+    /** Nimmt dieser Player nur Wünsche über die Warteschlange an? */
+    public function usesQueueFallback(): bool
+    {
+        return $this->queueFallback;
+    }
+
+    public function useQueueFallback(): self
+    {
+        $this->queueFallback = true;
+
+        return $this;
     }
 
     public function clearPlaybackTrouble(): self

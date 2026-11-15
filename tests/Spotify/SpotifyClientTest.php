@@ -100,6 +100,18 @@ final class SpotifyClientTest extends TestCase
         self::assertSame('/me/player/play', $log->warnings()[0]['context']['path']);
     }
 
+    /** 202 bleibt eine Warnung: Spotify erreicht das Gerät nicht, der Befehl verfällt still. */
+    public function testOnlyAnUnreachableDeviceStillWarns(): void
+    {
+        $log = $this->collectingLogger();
+        $client = $this->clientWith($log, new MockResponse('', ['http_code' => 202]));
+
+        $client->skipToNext($this->host());
+
+        self::assertCount(1, $log->warnings());
+        self::assertSame(202, $log->warnings()[0]['context']['status']);
+    }
+
     public function testAnExecutedPlayerCommandIsNotWorthALogLine(): void
     {
         $log = $this->collectingLogger();
@@ -196,16 +208,21 @@ final class SpotifyClientTest extends TestCase
         self::assertStringContainsString('device_id=device-1', $seen);
     }
 
-    /** Der Fall vom 11.11.: 200 statt 204, und in der Warteschlange landet nichts. */
-    public function testAQueueCommandWithTheWrongStatusIsLoggedWithWhatCameBack(): void
+    /**
+     * 200 mit undurchsichtigem Körper ist kein Fehler.
+     *
+     * So antworten POST /me/player/queue und /me/player/next auf diesem Konto – und sie werden
+     * ausgeführt, nachgemessen am 15.11.2026: Die Musik wechselte. Die Warnung lief damit bei
+     * jedem Wechsel und ging als E-Mail aus dem Cron hinaus.
+     */
+    public function testAQueueCommandThatAnswersTwoHundredIsNotAWarning(): void
     {
         $log = $this->collectingLogger();
-        $client = $this->clientWith($log, new MockResponse('yIapJeGeBVsqLVs874nacau4cUU', ['http_code' => 200]));
+        $client = $this->clientWith($log, new MockResponse('akfsJ0SfpGA5BlJqBlN5eT74uDU', ['http_code' => 200]));
 
         $client->addToQueue($this->host(), 'spotify:track:'.str_repeat('a', 22));
 
-        self::assertSame(200, $log->warnings()[0]['context']['status']);
-        self::assertSame('yIapJeGeBVsqLVs874nacau4cUU', $log->warnings()[0]['context']['body']);
+        self::assertSame([], $log->warnings(), 'Ausgeführt ist keine Warnung wert.');
     }
 
     public function testTheQueueIsReadAsTracks(): void

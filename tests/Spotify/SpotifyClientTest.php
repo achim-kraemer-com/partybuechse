@@ -173,6 +173,59 @@ final class SpotifyClientTest extends TestCase
         self::assertStringContainsString('"uris"', $seen[2]);
     }
 
+    /**
+     * Die Playlist, aus der die Büchse spielt: angelegt und dann immer ganz ersetzt.
+     *
+     * Ein einziges PUT pro Start – kein Hinzufügen und Entfernen. Damit steht darin nach jedem
+     * Wechsel genau die Rangliste und nichts bleibt liegen.
+     */
+    public function testTheWishPlaylistIsCreatedPrivateAndReplacedInOneCall(): void
+    {
+        $seen = [];
+        $httpClient = new MockHttpClient(function (string $method, string $url, array $options) use (&$seen): MockResponse {
+            $seen[] = ['method' => $method, 'url' => $url, 'body' => (string) ($options['body'] ?? '')];
+
+            return new MockResponse('{"id":"pl123"}', ['http_code' => 201]);
+        });
+        $client = new SpotifyClient($httpClient, $this->tokenProvider($httpClient), $this->clock, new NullLogger());
+
+        $id = $client->createPlaylist($this->host(), 'Partybüchse', 'Wunschliste');
+        $client->replacePlaylistTracks($this->host(), $id, ['spotify:track:'.str_repeat('a', 22)]);
+
+        self::assertSame('pl123', $id);
+        self::assertSame('POST', $seen[0]['method']);
+        self::assertSame(SpotifyClient::API_BASE.'/users/spotify-user-1/playlists', $seen[0]['url']);
+        $created = json_decode($seen[0]['body'], true);
+        self::assertSame('Partybüchse', $created['name']);
+        self::assertFalse($created['public'], 'Privat: Die Liste gehört niemandem sonst.');
+
+        self::assertSame('PUT', $seen[1]['method']);
+        self::assertSame(SpotifyClient::API_BASE.'/playlists/pl123/tracks', $seen[1]['url']);
+        self::assertSame(
+            ['uris' => ['spotify:track:'.str_repeat('a', 22)]],
+            json_decode($seen[1]['body'], true),
+        );
+    }
+
+    /** Eine Playlist wird von vorn gespielt, nicht da, wo das Konto sie zuletzt verlassen hat. */
+    public function testAPlaylistIsStartedAtItsFirstEntry(): void
+    {
+        $seen = '';
+        $httpClient = new MockHttpClient(function (string $method, string $url, array $options) use (&$seen): MockResponse {
+            $seen = (string) ($options['body'] ?? '');
+
+            return new MockResponse('', ['http_code' => 204]);
+        });
+        $client = new SpotifyClient($httpClient, $this->tokenProvider($httpClient), $this->clock, new NullLogger());
+
+        $client->startPlayback($this->host(), [], 'spotify:playlist:pl123', 'device-1', 0);
+
+        self::assertSame(
+            ['context_uri' => 'spotify:playlist:pl123', 'offset' => ['position' => 0]],
+            json_decode($seen, true),
+        );
+    }
+
     /** Der von Spotify vorgesehene Weg, ein Gerät zu übernehmen: PUT /me/player. */
     public function testTransferSendsTheDeviceAndAsksForPlayback(): void
     {

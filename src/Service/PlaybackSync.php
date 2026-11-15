@@ -172,6 +172,7 @@ class PlaybackSync
         private readonly ClockInterface $clock,
         private readonly LockFactory $lockFactory,
         private readonly LoggerInterface $logger,
+        private readonly WishPlaylist $playlist,
     ) {
     }
 
@@ -783,6 +784,11 @@ class PlaybackSync
         $wish->markPlaying($now);
         $this->entityManager->flush();
 
+        // Der erste Weg: die eigene Playlist. Ein „play“ mit einem Playlist-Zusammenhang nimmt
+        // auch der Player an, der eines mit einzelnen Titeln verwirft – und die Playlist ist
+        // genau diese Rangliste, denn die Büchse schreibt sie bei jedem Start neu.
+        $playlistUri = $this->playlist->fill($party->getHost(), $ranking);
+
         // Hat der Player den letzten Startbefehl verworfen, dann nicht noch einmal dasselbe.
         //
         // Am 14.11.2026 liess sich auf dem Gerät des Hosts kein Zusammenhang aus einzelnen
@@ -798,7 +804,9 @@ class PlaybackSync
         $viaQueue = $party->usesQueueFallback();
 
         try {
-            if ($viaQueue) {
+            if (null !== $playlistUri) {
+                $this->spotify->startPlayback($party->getHost(), [], $playlistUri, $deviceId, 0);
+            } elseif ($viaQueue) {
                 $this->spotify->addToQueue($party->getHost(), $wish->getSpotifyUri());
                 $this->spotify->skipToNext($party->getHost());
             } else {
@@ -823,8 +831,12 @@ class PlaybackSync
             'party' => $party->getCode(),
             'what' => $what,
             'wish' => $wish->getSpotifyUri(),
-            'way' => $viaQueue ? 'queue+next' : 'play',
-            'preloaded' => $viaQueue ? [] : \array_slice($uris, 1),
+            'way' => match (true) {
+                null !== $playlistUri => 'playlist',
+                $viaQueue => 'queue+next',
+                default => 'play',
+            },
+            'preloaded' => $viaQueue && null === $playlistUri ? [] : \array_slice($uris, 1),
         ]);
 
         return [sprintf('%s: %s', $what, $this->label($wish))];

@@ -11,6 +11,7 @@ use App\Repository\PartyRepository;
 use App\Repository\SuggestionRepository;
 use App\Service\PlaybackSync;
 use App\Service\VotingService;
+use App\Service\WishPlaylist;
 use App\Spotify\PlaybackState;
 use App\Spotify\SpotifyApiException;
 use App\Spotify\TrackInfo;
@@ -64,6 +65,7 @@ final class PlaybackSyncTest extends KernelTestCase
             $this->clock,
             new LockFactory(new InMemoryStore()),
             new NullLogger(),
+            new WishPlaylist($this->spotify, $this->em, new NullLogger()),
         );
 
         $now = $this->clock->now();
@@ -142,10 +144,7 @@ final class PlaybackSyncTest extends KernelTestCase
         $result = $this->sync->sync($this->party);
 
         self::assertSame(Party::SYNC_OK, $result->status);
-        self::assertContains(
-            ['play', [$this->top->getSpotifyUri(), $this->second->getSpotifyUri()], null],
-            $this->spotify->calls,
-        );
+        $this->assertPlaylistStarted($this->top, $this->second);
         self::assertSame(SuggestionStatus::Playing, $this->top->getStatus());
         self::assertEquals($this->clock->now(), $this->top->getStartedAt());
         self::assertSame(SuggestionStatus::Open, $this->second->getStatus(), 'Der Nachfolger bleibt in der Liste.');
@@ -169,12 +168,8 @@ final class PlaybackSyncTest extends KernelTestCase
 
         $play = array_values(array_filter($this->spotify->calls, static fn (array $c): bool => 'play' === $c[0]));
         self::assertCount(1, $play);
-        self::assertSame(
-            [$this->top->getSpotifyUri(), $this->second->getSpotifyUri(), $third->getSpotifyUri()],
-            $play[0][1],
-            'Top-Wunsch und Nachfolger, in der Reihenfolge der Rangliste.',
-        );
-        self::assertCount(PlaybackSync::PRELOAD, $play[0][1]);
+        $this->assertPlaylistStarted($this->top, $this->second, $third);
+        self::assertCount(PlaybackSync::PRELOAD, $this->spotify->playlistTracks);
     }
 
     /**
@@ -223,10 +218,7 @@ final class PlaybackSyncTest extends KernelTestCase
         $this->spotify->state = $this->playing(Fixtures::track('h', 'Host Song'), progressMs: 199_000, isPlaying: true);
         $this->sync->sync($this->party);
 
-        self::assertContains(
-            ['play', [$this->second->getSpotifyUri(), $this->top->getSpotifyUri()], null],
-            $this->spotify->calls,
-        );
+        $this->assertPlaylistStarted($this->second, $this->top);
         self::assertSame(SuggestionStatus::Playing, $this->second->getStatus());
         self::assertSame(SuggestionStatus::Open, $this->top->getStatus(), 'Der überholte Wunsch bleibt in der Liste – als Nachfolger.');
     }
@@ -237,10 +229,7 @@ final class PlaybackSyncTest extends KernelTestCase
 
         $this->sync->sync($this->party);
 
-        self::assertContains(
-            ['play', [$this->top->getSpotifyUri(), $this->second->getSpotifyUri()], null],
-            $this->spotify->calls,
-        );
+        $this->assertPlaylistStarted($this->top, $this->second);
         self::assertSame(SuggestionStatus::Playing, $this->top->getStatus());
     }
 
@@ -309,6 +298,73 @@ final class PlaybackSyncTest extends KernelTestCase
         $this->sync->sync($this->party);
 
         self::assertNotContains('play', $this->spotify->callNames());
+    }
+
+    /** Die Playlist wird einmal angelegt und danach nur noch neu beschrieben. */
+    public function testTheWishPlaylistIsCreatedOnceAndRewrittenOnEveryStart(): void
+    {
+        $this->spotify->state = new PlaybackState('dev', 'Küche', false, 0, null, $this->clock->now());
+        $this->sync->sync($this->party);
+
+        self::assertSame('playlist-1', $this->party->getHost()->getWishPlaylistId());
+        $this->assertPlaylistStarted($this->top, $this->second);
+
+        // Der nächste Wechsel: dieselbe Playlist, neuer Inhalt.
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+        $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 199_000, isPlaying: true);
+        $this->sync->sync($this->party);
+
+        self::assertSame([$this->second->getSpotifyUri()], $this->spotify->playlistTracks);
+        self::assertSame(
+            1,
+            \count(array_filter($this->spotify->callNames(), static fn (string $n): bool => 'createPlaylist' === $n)),
+            'Nur eine Playlist pro Konto.',
+        );
+    }
+
+    /**
+     * Fehlt dem Token „playlist-modify-private“, gibt Spotify die Playlist nicht her. Dann
+     * bleibt es beim alten Weg – und die Büchse läuft nicht bei jedem Durchgang dagegen.
+     */
+    public function testWithoutThePermissionTheOldWayIsUsedAndRemembered(): void
+    {
+        $this->spotify->failPlaylist = new SpotifyApiException('Insufficient client scope', 403);
+        $this->spotify->state = new PlaybackState('dev', 'Küche', false, 0, null, $this->clock->now());
+
+        $result = $this->sync->sync($this->party);
+
+        self::assertSame(Party::SYNC_OK, $result->status);
+        self::assertContains(
+            ['play', [$this->top->getSpotifyUri(), $this->second->getSpotifyUri()], null],
+            $this->spotify->calls,
+            'Der alte Weg: einzelne Titel.',
+        );
+        self::assertTrue($this->party->getHost()->isWishPlaylistRefused());
+
+        // Und beim nächsten Mal wird es nicht noch einmal versucht.
+        $before = \count(array_filter($this->spotify->callNames(), static fn (string $n): bool => 'createPlaylist' === $n));
+        $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
+        $this->spotify->state = $this->playing($this->top->toTrackInfo(), progressMs: 199_000, isPlaying: true);
+        $this->sync->sync($this->party);
+
+        self::assertSame(
+            $before,
+            \count(array_filter($this->spotify->callNames(), static fn (string $n): bool => 'createPlaylist' === $n)),
+        );
+    }
+
+    /** Hat der Host die Playlist gelöscht, legt die Büchse eine neue an. */
+    public function testADeletedPlaylistIsCreatedAgain(): void
+    {
+        $this->party->getHost()->setWishPlaylistId('weg');
+        $this->em->flush();
+        $this->spotify->failPlaylist = new SpotifyApiException('Not found', 404);
+        $this->spotify->state = new PlaybackState('dev', 'Küche', false, 0, null, $this->clock->now());
+
+        $this->sync->sync($this->party);
+
+        self::assertNull($this->party->getHost()->getWishPlaylistId(), 'Vergessen.');
+        self::assertFalse($this->party->getHost()->isWishPlaylistRefused(), 'Aber nicht aufgegeben.');
     }
 
     /** Der laufende Wunsch bleibt laufen; erst wenn er zweimal nicht mehr läuft, ist er durch. */
@@ -397,7 +453,7 @@ final class PlaybackSyncTest extends KernelTestCase
 
         self::assertSame(SuggestionStatus::Played, $this->top->getStatus());
         self::assertSame(SuggestionStatus::Playing, $this->second->getStatus());
-        self::assertContains(['play', [$this->second->getSpotifyUri()], null], $this->spotify->calls);
+        $this->assertPlaylistStarted($this->second);
         self::assertStringContainsString('Zurückgeholt', (string) $result->message);
     }
 
@@ -454,7 +510,7 @@ final class PlaybackSyncTest extends KernelTestCase
 
         $result = $this->sync->sync($this->party);
 
-        self::assertContains(['play', [$this->second->getSpotifyUri()], null], $this->spotify->calls);
+        $this->assertPlaylistStarted($this->second);
         self::assertSame(SuggestionStatus::Played, $this->top->getStatus(), 'Der Vorgänger ist abgehakt.');
         self::assertSame(SuggestionStatus::Playing, $this->second->getStatus());
         self::assertStringContainsString('Second Wish', (string) $result->message);
@@ -545,7 +601,7 @@ final class PlaybackSyncTest extends KernelTestCase
         self::assertSame(Party::SYNC_OK, $result->status);
         self::assertSame(SuggestionStatus::Played, $this->top->getStatus());
         self::assertSame(SuggestionStatus::Playing, $this->second->getStatus());
-        self::assertContains(['play', [$this->second->getSpotifyUri()], null], $this->spotify->calls);
+        $this->assertPlaylistStarted($this->second);
         self::assertNotContains('next', $this->spotify->callNames());
     }
 
@@ -709,6 +765,7 @@ final class PlaybackSyncTest extends KernelTestCase
      */
     public function testAfterARejectedStartTheWishIsQueuedAndSkippedInto(): void
     {
+        $this->withoutPlaylist();
         $this->spotify->state = new PlaybackState('dev', 'Küche', false, 0, null, $this->clock->now());
         $this->sync->sync($this->party);
         self::assertNotContains('queue', $this->spotify->callNames(), 'Der erste Versuch geht über play.');
@@ -771,6 +828,7 @@ final class PlaybackSyncTest extends KernelTestCase
      */
     public function testAPlayerThatNeedsTheQueueKeepsGettingIt(): void
     {
+        $this->withoutPlaylist();
         $this->spotify->state = new PlaybackState('dev', 'Küche', false, 0, null, $this->clock->now());
         $this->sync->sync($this->party);
         $this->clock->sleep(PlaybackSync::STARTUP_SECONDS);
@@ -935,6 +993,36 @@ final class PlaybackSyncTest extends KernelTestCase
 
         $this->clock->sleep(PlaybackSync::MIN_INTERVAL_SECONDS);
         self::assertNotNull($this->sync->syncIfDue($this->party));
+    }
+
+    /**
+     * Der Weg über die eigene Playlist: Sie enthält genau diese Wünsche, und gespielt wird sie
+     * von vorn.
+     */
+    private function assertPlaylistStarted(Suggestion ...$wishes): void
+    {
+        self::assertContains(
+            ['play', [], 'spotify:playlist:playlist-1'],
+            $this->spotify->calls,
+            'Gestartet wird die Playlist, nicht eine Reihe einzelner Titel.',
+        );
+        self::assertSame(
+            array_map(static fn (Suggestion $wish): string => $wish->getSpotifyUri(), $wishes),
+            $this->spotify->playlistTracks,
+            'Und darin steht die Rangliste.',
+        );
+    }
+
+    /**
+     * Für die Tests des alten Weges: Spotify gibt keine Playlist her.
+     *
+     * So ist es bei jedem Token, das vor dieser Erweiterung erteilt wurde – ihm fehlt
+     * „playlist-modify-private“.
+     */
+    private function withoutPlaylist(): void
+    {
+        $this->party->getHost()->refuseWishPlaylist();
+        $this->em->flush();
     }
 
     private function playing(TrackInfo $track, int $progressMs, bool $isPlaying): PlaybackState

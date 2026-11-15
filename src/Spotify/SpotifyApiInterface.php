@@ -42,7 +42,29 @@ interface SpotifyApiInterface
      *
      * @throws SpotifyApiException
      */
-    public function startPlayback(Host $host, array $uris = [], ?string $contextUri = null, ?string $deviceId = null): void;
+    public function startPlayback(Host $host, array $uris = [], ?string $contextUri = null, ?string $deviceId = null, ?int $offset = null): void;
+
+    /**
+     * Legt eine private Playlist an und gibt deren Kennung zurück.
+     *
+     * Die Büchse hält genau eine davon pro Spotify-Konto und beschreibt sie immer neu
+     * (App\Service\WishPlaylist).
+     *
+     * @throws SpotifyApiException
+     */
+    public function createPlaylist(Host $host, string $name, string $description = ''): string;
+
+    /**
+     * Ersetzt den Inhalt einer Playlist durch genau diese Titel, in dieser Reihenfolge.
+     *
+     * Ein einziger Aufruf (PUT), kein Hinzufügen und Entfernen – damit ist die Playlist nach
+     * jedem Start genau die Rangliste.
+     *
+     * @param string[] $uris
+     *
+     * @throws SpotifyApiException
+     */
+    public function replacePlaylistTracks(Host $host, string $playlistId, array $uris): void;
 
     /** @throws SpotifyApiException */
     public function skipToNext(Host $host, ?string $deviceId = null): void;

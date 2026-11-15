@@ -16,6 +16,11 @@ Symfony 7.4 · PHP ≥ 8.2 · SQLite · kein Build-Schritt im Frontend · Docker
 3. *Which API/SDKs are you planning to use?* → **Web API**.
 4. Client-ID und Client-Secret kopieren.
 
+Die Partybüchse fragt diese Berechtigungen an: `user-read-playback-state`,
+`user-modify-playback-state`, `user-read-currently-playing` und `playlist-modify-private` – die
+letzte für die Playlist, aus der sie spielt. Kam die Verbindung vor dieser Erweiterung zustande,
+fehlt sie dem Token: einmal **Mit Spotify verbinden** in der Host-Ansicht, dann ist sie da.
+
 Hinweise zum aktuellen Development Mode von Spotify (Stand 2026):
 
 - Der App-Inhaber braucht **Spotify Premium**, sonst funktioniert die Web API gar nicht.
@@ -181,9 +186,10 @@ bei einem laufenden Titel seltener – der Abstand kommt aus dessen Restspielzei
    hat – der mitgegebene Nachfolger, oder einer, den der Host in Spotify selbst gestartet hat –,
    gilt er ab jetzt als der laufende (`playing`). Dann den Schnappschuss „Läuft gerade“ schreiben.
 3. Starten: Ist der Player untätig, sind vom laufenden Titel **≤ 3 s** übrig (`TAKEOVER_MS`) oder
-   hat Spotify nach unserem Titel selbst entschieden, startet die Büchse mit
-   `PUT /me/player/play` den bestbewerteten Wunsch – **und gibt die nächsten der Liste gleich
-   mit** (`PRELOAD`, zusammen drei Titel).
+   hat Spotify nach unserem Titel selbst entschieden, schreibt die Büchse die Rangliste in ihre
+   Playlist (`PRELOAD`, zusammen drei Titel) und startet diese mit `PUT /me/player/play` von
+   vorn. Ohne die Berechtigung dafür gehen dieselben Titel einzeln hinaus (`uris`), und bei
+   einem Player, der das verwirft, über die Warteschlange.
 4. Keine Wünsche offen: Fallback-Playlist starten (falls konfiguriert) – wenn der Player untätig
    ist oder gerade der letzte Wunsch ausläuft. Ohne Playlist entscheidet dann Spotify (Autoplay),
    was weiterspielt.
@@ -198,6 +204,15 @@ es auch treffen. Zwischen zwei Cron-Läufen, nach einer Drosselung, bei einer la
 traf die Büchse es nicht – und dann entschied Spotify. Drei Regeln halten den Wechsel jetzt
 zusammen (alle drei in `PlaybackSyncTest`, der ganze Abend in `PartyNightTest`):
 
+- **Aus einer eigenen Playlist starten.** Die Büchse hält eine private Playlist („Partybüchse")
+  im Konto des Hosts, schreibt bei jedem Start die Rangliste hinein (ein `PUT`, der den Inhalt
+  ganz ersetzt) und spielt sie von vorn (`context_uri` + `offset`). Das ist **nicht** Spotifys
+  Warteschlange: Der Inhalt gehört der Büchse, sie ersetzt ihn vollständig, und es bleibt nichts
+  darin liegen, was in der nächsten Party anläuft. Nötig wurde das, weil der Player des Hosts
+  ein `play` mit einzelnen Titeln (`uris`) verwarf, solange er spielte – einen
+  Playlist-Zusammenhang nahm derselbe Player an. Dafür braucht das Token
+  `playlist-modify-private`; fehlt es (jedes Token von vor dieser Erweiterung), merkt sich der
+  Host das und es bleibt beim alten Weg, bis er **Spotify neu verbindet**.
 - **Nie allein starten.** Ein `play` nimmt immer den Top-Wunsch *und* die beiden nächsten der
   Liste mit (`PRELOAD`). Spotify spielt sie in dieser Reihenfolge, ohne Lücke. Jeder Titel über
   den ersten hinaus ist ein Wechsel, den die Büchse ganz verschlafen darf: Dann läuft kein
@@ -304,7 +319,7 @@ Seiten.
 src/Controller      Home, Login, Spotify-Verbindung, Host, Gast, Display, QR, JSON-API
 src/Entity          Host, Party, Guest, Suggestion (+Status), Vote
 src/Security        HostUser, HostUserProvider, HostLoginAuthenticator, HostCredentials (aus Env)
-src/Service         VotingService, PlaybackSync (der DJ), TrackLookup, GuestResolver, HostSession, …
+src/Service         VotingService, PlaybackSync (der DJ), WishPlaylist (die Liste, aus der er spielt), TrackLookup, GuestResolver, …
 src/Doctrine        SqlitePragmasMiddleware (WAL, busy_timeout)
 src/Spotify         SpotifyClient (Web API), SpotifyAuthenticator (OAuth), HostTokenProvider, DTOs
 templates/          Twig, Design angelehnt an achim-kraemer.com (Lexend, dunkel, Violett/Blau)

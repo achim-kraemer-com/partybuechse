@@ -75,7 +75,36 @@ final class FakeSpotifyApi implements SpotifyApiInterface
         return $this->state;
     }
 
-    public function startPlayback(Host $host, array $uris = [], ?string $contextUri = null, ?string $deviceId = null): void
+    /** Die Kennung der Playlist, die die Buechse angelegt hat. */
+    public ?string $playlistId = null;
+
+    /** Spotify gibt keine Playlist her (fehlende Berechtigung). */
+    public ?SpotifyApiException $failPlaylist = null;
+
+    /** @var string[] Inhalt der Playlist, zuletzt geschrieben */
+    public array $playlistTracks = [];
+
+    public function createPlaylist(Host $host, string $name, string $description = ''): string
+    {
+        $this->calls[] = ['createPlaylist', $name];
+        if (null !== $this->failPlaylist) {
+            throw $this->failPlaylist;
+        }
+
+        return $this->playlistId ??= 'playlist-1';
+    }
+
+    public function replacePlaylistTracks(Host $host, string $playlistId, array $uris): void
+    {
+        $this->calls[] = ['playlistTracks', $playlistId, array_values($uris)];
+        if (null !== $this->failPlaylist) {
+            throw $this->failPlaylist;
+        }
+
+        $this->playlistTracks = array_values($uris);
+    }
+
+    public function startPlayback(Host $host, array $uris = [], ?string $contextUri = null, ?string $deviceId = null, ?int $offset = null): void
     {
         $this->calls[] = ['play', $uris, $contextUri];
         if ($this->failPlayback) {

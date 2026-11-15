@@ -12,6 +12,7 @@ use App\Repository\PartyRepository;
 use App\Repository\SuggestionRepository;
 use App\Service\PlaybackSync;
 use App\Service\VotingService;
+use App\Service\WishPlaylist;
 use App\Tests\Support\Fixtures;
 use App\Tests\Support\SchemaTrait;
 use App\Tests\Support\SpotifyPlayerSimulator;
@@ -77,6 +78,7 @@ final class PartyNightTest extends KernelTestCase
             $this->clock,
             new LockFactory(new InMemoryStore()),
             new NullLogger(),
+            new WishPlaylist($this->player, $this->em, new NullLogger()),
         );
 
         $now = $this->clock->now();
@@ -184,26 +186,26 @@ final class PartyNightTest extends KernelTestCase
     }
 
     /**
-     * Und derselbe Abend auf dem Gerät vom 15.11.2026, das sich seinen Zusammenhang nicht
-     * ersetzen lässt: Jedes „play“ mit Titeln wird quittiert und verworfen, und gehen ihm die
-     * Titel aus, beginnt er den letzten wieder. So lief dort ein Wunsch dreimal hintereinander
-     * und die Liste stand still.
+     * Derselbe Abend auf dem Gerät vom 15.11.2026, das sich seinen Zusammenhang aus einzelnen
+     * Titeln nicht ersetzen lässt: Jedes „play“ mit uris wird quittiert und verworfen, und
+     * gehen ihm die Titel aus, beginnt er den letzten wieder. So lief dort ein Wunsch dreimal
+     * hintereinander und die Liste stand still.
      *
-     * Die Büchse merkt sich das nach dem ersten verworfenen Start (party.queue_fallback) und
-     * reiht von da an ein, statt zu starten.
+     * Über die eigene Playlist läuft derselbe Abend durch – ohne Rückfall, ohne Fehlstart. Das
+     * ist der Grund für WishPlaylist.
      */
-    public function testTheListAlsoPlaysOnAPlayerThatRejectsEveryPlayCommand(): void
+    public function testTheListPlaysOnAPlayerThatRejectsEverySingleTrackCommand(): void
     {
         $this->player->keepsItsOwnContext = true;
 
-        $this->night(seconds: 240);
+        $this->night(seconds: 180);
 
-        // Der letzte Wunsch läuft bei diesem Player weiter von vorn, wenn die Liste leer ist:
-        // Dann hat die Büchse nichts mehr, womit sie ihn ersetzen könnte. Dagegen hilft nur ein
-        // neuer Wunsch – oder eine Fallback-Playlist, die dieser Player allerdings genauso
-        // verwirft wie jedes andere „play“, solange er spielt.
+        // Der letzte Wunsch läuft bei diesem Player weiter von vorn, sobald nichts mehr offen
+        // ist: Dann hat die Büchse nichts, womit sie ihn ersetzen könnte. Eine
+        // Fallback-Playlist greift dort – die nimmt dieser Player an (siehe den Test darunter).
         $this->assertTheListWasPlayed(lastKeepsRunning: true);
-        self::assertTrue($this->party->usesQueueFallback(), 'Und sie weiss jetzt, womit sie es zu tun hat.');
+        self::assertFalse($this->party->usesQueueFallback(), 'Kein Rückfall nötig.');
+        self::assertSame(0, $this->party->getFailedStarts(), 'Und kein einziger Fehlstart.');
     }
 
     /**

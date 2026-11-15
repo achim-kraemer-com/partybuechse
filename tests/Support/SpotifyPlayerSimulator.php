@@ -146,21 +146,49 @@ final class SpotifyPlayerSimulator implements SpotifyApiInterface
         );
     }
 
-    public function startPlayback(Host $host, array $uris = [], ?string $contextUri = null, ?string $deviceId = null): void
+    /** @var array<string, string[]> Playlists dieses Kontos: Kennung => Titel */
+    private array $playlists = [];
+
+    public function createPlaylist(Host $host, string $name, string $description = ''): string
+    {
+        $this->calls[] = ['createPlaylist', $name];
+        $id = 'pb-'.(\count($this->playlists) + 1);
+        $this->playlists[$id] = [];
+
+        return $id;
+    }
+
+    public function replacePlaylistTracks(Host $host, string $playlistId, array $uris): void
+    {
+        $this->calls[] = ['playlistTracks', $playlistId, array_values($uris)];
+        $this->playlists[$playlistId] = array_values($uris);
+    }
+
+    public function startPlayback(Host $host, array $uris = [], ?string $contextUri = null, ?string $deviceId = null, ?int $offset = null): void
     {
         $this->calls[] = ['play', array_values($uris), $contextUri];
 
+        // Die Eigenheit des Geräts vom 15.11.2026: Ein Zusammenhang aus einzelnen Titeln wird
+        // verworfen, solange es spielt – ein Playlist-Zusammenhang nicht.
         if ($this->keepsItsOwnContext && $this->playing && [] !== $uris) {
             return; // quittiert und verworfen
         }
 
+        $playlist = null === $contextUri ? null : ($this->playlists[str_replace('spotify:playlist:', '', $contextUri)] ?? null);
+
         if ([] !== $uris) {
             $this->context = array_values($uris);
+        } elseif (null !== $playlist) {
+            $this->context = $playlist;
         } elseif (null !== $contextUri) {
-            // Eine Playlist läuft von sich aus weiter; ein Titel daraus genügt hier.
+            // Eine fremde Playlist läuft von sich aus weiter; ein Titel daraus genügt hier.
             $this->context = [self::FALLBACK_URI];
         } else {
             return; // „weiterspielen“ ohne Angabe
+        }
+
+        if ([] === $this->context) {
+            return;
         }
 
         $this->index = 0;

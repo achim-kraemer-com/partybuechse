@@ -107,13 +107,18 @@ class SpotifyClient implements SpotifyApiInterface
      * gebe keines, wird ausdrücklich übergeben (PUT /me/player, der dafür vorgesehene Weg) und
      * noch einmal gestartet.
      */
-    public function startPlayback(Host $host, array $uris = [], ?string $contextUri = null, ?string $deviceId = null): void
+    public function startPlayback(Host $host, array $uris = [], ?string $contextUri = null, ?string $deviceId = null, ?int $offset = null): void
     {
         $body = [];
         if ([] !== $uris) {
             $body['uris'] = array_values($uris);
         } elseif (null !== $contextUri) {
             $body['context_uri'] = $contextUri;
+        }
+        if (null !== $offset && [] !== $body) {
+            // Bei einer Playlist steht hier, bei welchem Eintrag sie anfängt. Ohne die Angabe
+            // setzt Spotify sie dort fort, wo das Konto sie zuletzt verlassen hat.
+            $body['offset'] = ['position' => max(0, $offset)];
         }
         $options = [] === $body ? [] : ['json' => $body];
 
@@ -130,6 +135,36 @@ class SpotifyClient implements SpotifyApiInterface
             $this->transferPlayback($host, $deviceId, false);
             $this->command($host, 'PUT', '/me/player/play', $options);
         }
+    }
+
+    public function createPlaylist(Host $host, string $name, string $description = ''): string
+    {
+        $data = $this->call($host, 'POST', '/users/'.rawurlencode($host->getSpotifyUserId()).'/playlists', [
+            'json' => [
+                'name' => $name,
+                'description' => $description,
+                'public' => false,
+                // Keine „collaborative“ Playlist: Nur dieses Konto schreibt hinein.
+                'collaborative' => false,
+            ],
+        ]);
+
+        $id = isset($data['id']) ? (string) $data['id'] : '';
+        if ('' === $id) {
+            throw new SpotifyApiException('Spotify hat keine Playlist-Kennung zurückgegeben.', 502);
+        }
+
+        $this->logger->info('Created the wish playlist', ['playlist' => $id, 'name' => $name]);
+
+        return $id;
+    }
+
+    public function replacePlaylistTracks(Host $host, string $playlistId, array $uris): void
+    {
+        // Spotify nimmt hier höchstens 100 Titel an.
+        $this->send($host, 'PUT', '/playlists/'.rawurlencode($playlistId).'/tracks', [
+            'json' => ['uris' => array_values(\array_slice($uris, 0, 100))],
+        ]);
     }
 
     public function skipToNext(Host $host, ?string $deviceId = null): void

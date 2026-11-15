@@ -25,6 +25,14 @@ class SpotifyAuthenticator
         'user-read-playback-state',
         'user-modify-playback-state',
         'user-read-currently-playing',
+        // Für die Playlist, aus der die Büchse die Wünsche startet (WishPlaylist).
+        //
+        // Ein „play“ mit einzelnen Titeln (uris) verwarf der Player des Hosts, solange er
+        // spielte – einen Playlist-Zusammenhang (context_uri) nahm derselbe Player an. Also
+        // schreibt die Büchse die Rangliste in eine eigene, private Playlist und spielt diese.
+        // Ohne diese Berechtigung geht es weiter wie vorher; der Host muss Spotify dafür einmal
+        // neu verbinden.
+        'playlist-modify-private',
     ];
 
     public function __construct(
@@ -110,6 +118,10 @@ class SpotifyAuthenticator
             $host->updateTokens((string) $tokens['access_token'], (string) $tokens['refresh_token'], $expiresAt);
         }
         $host->setDisplayName(isset($profile['display_name']) ? (string) $profile['display_name'] : null);
+        // Dieses Token kann vielleicht mehr als das vorige: Hat Spotify die Wunsch-Playlist
+        // einmal abgelehnt, weil „playlist-modify-private“ fehlte, ist nach einer neuen
+        // Anmeldung ein Versuch fällig. Genau dafür ist sie hier.
+        $host->forgetWishPlaylist();
         $this->entityManager->flush();
 
         return $host;

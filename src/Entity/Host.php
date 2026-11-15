@@ -41,6 +41,26 @@ class Host
     #[ORM\Column(type: Types::DATETIME_IMMUTABLE)]
     private \DateTimeImmutable $tokenExpiresAt;
 
+    /**
+     * Die Playlist, aus der die Büchse die Wünsche startet (spotify:playlist:… ohne Vorsatz).
+     *
+     * Sie wird einmal angelegt und bei jedem Start neu beschrieben. Grund: Ein „play“ mit
+     * einzelnen Titeln verwarf der Player des Hosts, solange er spielte – einen
+     * Playlist-Zusammenhang nahm er an.
+     */
+    #[ORM\Column(length: 64, nullable: true)]
+    private ?string $wishPlaylistId = null;
+
+    /**
+     * Spotify gibt die Playlist nicht her – dann bleibt es beim alten Weg.
+     *
+     * Das passiert mit einem Token, das vor dieser Erweiterung erteilt wurde: Ihm fehlt
+     * „playlist-modify-private“, und Spotify antwortet mit 403. Ohne diesen Vermerk liefe die
+     * Büchse bei jedem Durchgang dagegen.
+     */
+    #[ORM\Column(options: ['default' => false])]
+    private bool $wishPlaylistRefused = false;
+
     #[ORM\Column(type: Types::DATETIME_IMMUTABLE)]
     private \DateTimeImmutable $createdAt;
 
@@ -120,6 +140,38 @@ class Host
     public function isTokenExpiringWithin(\DateTimeImmutable $now, int $seconds = 60): bool
     {
         return $this->tokenExpiresAt->getTimestamp() - $now->getTimestamp() <= $seconds;
+    }
+
+    public function getWishPlaylistId(): ?string
+    {
+        return $this->wishPlaylistId;
+    }
+
+    public function setWishPlaylistId(?string $wishPlaylistId): self
+    {
+        $this->wishPlaylistId = $wishPlaylistId;
+
+        return $this;
+    }
+
+    public function isWishPlaylistRefused(): bool
+    {
+        return $this->wishPlaylistRefused;
+    }
+
+    public function refuseWishPlaylist(): self
+    {
+        $this->wishPlaylistRefused = true;
+
+        return $this;
+    }
+
+    /** Nach einer neuen Spotify-Anmeldung noch einmal versuchen: Das Token kann mehr können. */
+    public function forgetWishPlaylist(): self
+    {
+        $this->wishPlaylistRefused = false;
+
+        return $this;
     }
 
     public function getCreatedAt(): \DateTimeImmutable

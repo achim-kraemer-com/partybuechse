@@ -83,6 +83,13 @@ class SpotifyAuthController extends AbstractController
         $this->hostSession->useHost($host);
         $this->addFlash('success', sprintf('Spotify verbunden als %s.', $host->getDisplayName() ?? $host->getSpotifyUserId()));
 
+        // Erteilt hat Spotify vielleicht weniger, als die Büchse angefragt hat. Ohne diesen
+        // Hinweis merkt der Host es erst daran, dass die Wünsche einzeln hinausgehen – und das
+        // sieht er gar nicht.
+        if ($host->isWishPlaylistRefused()) {
+            $this->addFlash('error', 'Spotify hat die Berechtigung für die Wunsch-Playlist („playlist-modify-private“) nicht erteilt. Die Partybüchse startet die Wünsche dann einzeln. Verbinde Spotify noch einmal und bestätige das Fenster.');
+        }
+
         return $this->redirectToRoute('host_dashboard');
     }
 }

@@ -8,6 +8,7 @@ use App\Entity\Host;
 use App\Repository\HostRepository;
 use Doctrine\ORM\EntityManagerInterface;
 use Psr\Clock\ClockInterface;
+use Psr\Log\LoggerInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 
 /**
@@ -40,6 +41,7 @@ class SpotifyAuthenticator
         private readonly HostRepository $hosts,
         private readonly EntityManagerInterface $entityManager,
         private readonly ClockInterface $clock,
+        private readonly LoggerInterface $logger,
         private readonly string $spotifyClientId,
         private readonly string $spotifyClientSecret,
         private readonly string $spotifyRedirectUri,
@@ -64,7 +66,14 @@ class SpotifyAuthenticator
             'redirect_uri' => $this->spotifyRedirectUri,
             'scope' => implode(' ', self::SCOPES),
             'state' => $state,
-            'show_dialog' => 'false',
+            // Immer fragen.
+            //
+            // Mit 'false' schickt Spotify bei einer bestehenden Zustimmung sofort einen Code
+            // zurück – und stellt dabei ein Token mit dem Umfang aus, der damals erteilt wurde.
+            // Am 15.11.2026 kostete das drei Versuche: „Konto wechseln“ führte sichtbar nichts
+            // aus, das Token war neu, „playlist-modify-private“ fehlte trotzdem, und die
+            // Wunsch-Playlist blieb bei 403. Eine Erweiterung kommt nur mit dem Fenster durch.
+            'show_dialog' => 'true',
         ], '', '&', \PHP_QUERY_RFC3986);
     }
 
@@ -118,10 +127,22 @@ class SpotifyAuthenticator
             $host->updateTokens((string) $tokens['access_token'], (string) $tokens['refresh_token'], $expiresAt);
         }
         $host->setDisplayName(isset($profile['display_name']) ? (string) $profile['display_name'] : null);
-        // Dieses Token kann vielleicht mehr als das vorige: Hat Spotify die Wunsch-Playlist
-        // einmal abgelehnt, weil „playlist-modify-private“ fehlte, ist nach einer neuen
-        // Anmeldung ein Versuch fällig. Genau dafür ist sie hier.
-        $host->forgetWishPlaylist();
+
+        // Was Spotify wirklich erteilt hat, steht in der Antwort – und das ist nicht immer, was
+        // die Büchse angefragt hat: Bei einer bestehenden Zustimmung reicht Spotify den alten
+        // Umfang durch. Also hier nachsehen, statt es am 403 der ersten Playlist zu merken.
+        $granted = isset($tokens['scope']) ? explode(' ', (string) $tokens['scope']) : [];
+        $this->logger->info('Spotify completed the login', [
+            'host' => $host->getSpotifyUserId(),
+            'granted' => $granted,
+            'missing' => array_values(array_diff(self::SCOPES, $granted)),
+        ]);
+
+        if ([] === $granted || \in_array('playlist-modify-private', $granted, true)) {
+            $host->forgetWishPlaylist();
+        } else {
+            $host->refuseWishPlaylist();
+        }
         $this->entityManager->flush();
 
         return $host;

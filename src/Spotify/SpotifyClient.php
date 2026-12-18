@@ -139,14 +139,17 @@ class SpotifyClient implements SpotifyApiInterface
 
     public function createPlaylist(Host $host, string $name, string $description = ''): string
     {
+        // So wenig wie möglich im Körper: „public: false“ ist die Vorgabe, „collaborative“
+        // ebenso, und eine Beschreibung ist Zierde. Spotify antwortete am 15.11.2026 mit einem
+        // nackten „403 Forbidden“ – ohne Begründung –, und dann ist der kürzeste Aufruf der,
+        // über den sich am wenigsten streiten lässt.
+        $body = ['name' => $name, 'public' => false];
+        if ('' !== $description) {
+            $body['description'] = $description;
+        }
+
         $data = $this->call($host, 'POST', '/users/'.rawurlencode($host->getSpotifyUserId()).'/playlists', [
-            'json' => [
-                'name' => $name,
-                'description' => $description,
-                'public' => false,
-                // Keine „collaborative“ Playlist: Nur dieses Konto schreibt hinein.
-                'collaborative' => false,
-            ],
+            'json' => $body,
         ]);
 
         $id = isset($data['id']) ? (string) $data['id'] : '';

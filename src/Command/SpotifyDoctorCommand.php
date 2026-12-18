@@ -230,10 +230,20 @@ class SpotifyDoctorCommand extends Command
         try {
             $id = $this->spotify->createPlaylist($host, WishPlaylist::NAME, WishPlaylist::DESCRIPTION);
         } catch (SpotifyApiException $e) {
-            $io->error(sprintf('HTTP %s: %s', $e->statusCode ?? '?', $e->getMessage()));
-            $io->text('Die Begründung steht als „body“ in var/log/prod-*.log, Zeile „Spotify API error“.');
+            $io->warning(sprintf('Mit Beschreibung: HTTP %s – %s', $e->statusCode ?? '?', $e->getMessage()));
 
-            return Command::FAILURE;
+            // Gegenprobe mit dem kürzesten Körper, den Spotify annimmt: nur ein Name.
+            $io->text('POST /users/…/playlists nur mit {"name":…,"public":false}');
+
+            try {
+                $id = $this->spotify->createPlaylist($host, WishPlaylist::NAME);
+            } catch (SpotifyApiException $second) {
+                $io->error(sprintf('Auch ohne Beschreibung: HTTP %s – %s', $second->statusCode ?? '?', $second->getMessage()));
+                $io->text('Dann liegt es nicht am Aufruf. Die Begründung steht als „body“ in var/log/prod-*.log.');
+                $io->text('Ausweg: eine Playlist in Spotify selbst anlegen und ihre Adresse in der Host-Ansicht eintragen.');
+
+                return Command::FAILURE;
+            }
         }
 
         $host->setWishPlaylistId($id);
